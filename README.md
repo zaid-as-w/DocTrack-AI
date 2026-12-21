@@ -35,8 +35,8 @@ DocTrack AI solves the common problem of missed document renewals, expired statu
 └──────┬──────────────┬──────────────┬─────────────┬──────────┘
        │              │              │             │
 ┌──────▼──────┐┌──────▼──────┐┌──────▼─────┐┌──────▼──────────┐
-│  MongoDB    ││ Cloudinary  ││ Google     ││  Amazon SES     │
-│  Mongoose   ││ File Storage││ Gemini LLM ││  AWS SDK v3     │
+│  MongoDB    ││ Cloudinary  ││ Google     ││  Gmail API /    │
+│  Mongoose   ││ File Storage││ Gemini LLM ││  Twilio SMS     │
 │  (Atlas)    ││ (Cloud/Disk)││ (AI Chat)  ││  (Email / SMS)  │
 └─────────────┘└─────────────┘└────────────┘└─────────────────┘
 ```
@@ -48,31 +48,40 @@ DocTrack AI solves the common problem of missed document renewals, expired statu
 DockTrack-AI/
 ├── client/                     # Frontend Single-Page Application (Vite + React)
 │   ├── src/
-│   │   ├── components/         # Common, layout, and document components
+│   │   ├── components/         # common/, dashboard/, document/, layout/
 │   │   ├── context/            # AuthContext & ProfileContext
-│   │   ├── pages/              # 12+ application views (Dashboard, Radar, etc.)
-│   │   ├── services/           # Centralized Axios API client
+│   │   ├── data/               # Demo seed data (demoData.js)
+│   │   ├── pages/              # Application views + legal/ compliance pages
+│   │   ├── services/           # Centralized Axios API client (api.js)
 │   │   ├── App.jsx             # React router
+│   │   ├── index.css           # Global styles & design tokens
 │   │   └── main.jsx            # React root
 │   ├── .env.example            # Client env template (VITE_API_URL, VITE_APP_NAME)
+│   ├── .env.production         # Production Vite env config
 │   ├── vercel.json             # Vercel deployment routing config
+│   ├── vite.config.js          # Vite build & dev server config
 │   └── package.json
 │
 ├── server/                     # Backend REST API (Node.js + Express)
 │   ├── src/
 │   │   ├── config/             # env.js, db.js, validation.js
 │   │   ├── controllers/        # REST API controllers
-│   │   ├── middleware/         # auth, authorizeOwner, errorHandler, upload
-│   │   ├── models/             # Mongoose schemas (Document, Warranty, User, etc.)
+│   │   ├── middleware/         # auth, authorizeOwner, errorHandler, rateLimiter, securityHeaders, upload, validators
+│   │   ├── models/             # Mongoose schemas (Document, Warranty, User, Profile, etc.)
 │   │   ├── routes/             # API routes (/api/documents, /api/health, etc.)
-│   │   └── services/           # Cloudinary, Gemini, Email, SMS, Expiry Engine
-│   ├── uploads/                # Local file fallback storage
+│   │   ├── services/           # Cloudinary, Gemini, Gmail Email, Twilio SMS, OCR, Classification, Expiry Engine
+│   │   ├── utils/              # PDF image extraction helpers
+│   │   └── app.js              # Express app setup
+│   ├── tests/                  # Automated unit & integration test suites
+│   ├── data/                   # Local JSON fallback storage (gitignored)
+│   ├── uploads/                # Local file fallback storage (gitignored)
 │   ├── .env.example            # Complete backend env template
 │   ├── server.js               # Entry point (0.0.0.0 host binding)
 │   └── package.json
 │
-├── ai-service/                 # Optional Python / FastAPI Microservice
+├── ai-service/                 # Optional Python / FastAPI OCR Microservice
 │   ├── app/
+│   │   ├── __init__.py
 │   │   └── main.py             # FastAPI OCR & Classification service
 │   ├── requirements.txt
 │   └── .env.example
@@ -80,6 +89,8 @@ DockTrack-AI/
 ├── docs/                       # Comprehensive technical & deployment documentation
 │   └── deployment.md           # Step-by-step Render, Vercel & Atlas deployment guide
 │
+├── start.js                    # Full-stack concurrent dev launcher
+├── package.json                # Root workspace scripts
 ├── README.md                   # Full system documentation
 └── .gitignore                  # Git tracking exclusion rules
 ```

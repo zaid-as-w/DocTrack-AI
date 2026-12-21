@@ -23,15 +23,21 @@ import {
   ShieldAlert,
   AlertTriangle,
   ShieldCheck,
-  Lock
+  Lock,
+  Eye
 } from 'lucide-react';
 import StatusPill from '../components/common/StatusPill';
-import { DEMO_DOCUMENTS, RENEWAL_GUIDES } from '../data/demoData';
+import PasswordPromptModal from '../components/document/PasswordPromptModal';
+import DecryptedPreviewModal from '../components/document/DecryptedPreviewModal';
+import { RENEWAL_GUIDES } from '../data/demoData';
 import Toast from '../components/common/Toast';
 import {
   getDocumentById,
   updateDocument,
   deleteDocument,
+  previewEncryptedDocument,
+  downloadEncryptedDocument,
+  triggerBlobDownload,
   processOCR,
   classifyDocument
 } from '../services/api';
@@ -59,6 +65,10 @@ export default function DocumentDetailPage() {
   const [editPlace, setEditPlace] = useState('');
   const [editSummary, setEditSummary] = useState('');
   const [saving, setSaving] = useState(false);
+
+  // Vault Password Prompt & Decrypted Preview Modal State
+  const [promptState, setPromptState] = useState({ isOpen: false, mode: 'preview', loading: false, error: null });
+  const [previewState, setPreviewState] = useState({ isOpen: false, data: null });
 
   const fetchDoc = async () => {
     if (!id || id === 'undefined' || id === 'null') {
@@ -124,15 +134,46 @@ export default function DocumentDetailPage() {
     }
   };
 
-  const handleDelete = async () => {
-    if (window.confirm(`Are you sure you want to delete "${doc.title}"?`)) {
-      try {
-        await deleteDocument(doc.id || doc._id);
+  const openPasswordPrompt = (mode) => {
+    setPromptState({ isOpen: true, mode, loading: false, error: null });
+  };
+
+  const closePasswordPrompt = () => {
+    setPromptState({ isOpen: false, mode: 'preview', loading: false, error: null });
+  };
+
+  const handlePasswordPromptSubmit = async (password) => {
+    if (!doc) return;
+    const docId = doc.id || doc._id;
+    const { mode } = promptState;
+
+    setPromptState(prev => ({ ...prev, loading: true, error: null }));
+    try {
+      if (mode === 'preview') {
+        const decrypted = await previewEncryptedDocument(docId, password);
+        closePasswordPrompt();
+        setPreviewState({ isOpen: true, data: decrypted });
+      } else if (mode === 'download') {
+        const decrypted = await downloadEncryptedDocument(docId, password);
+        triggerBlobDownload(decrypted.blob, decrypted.fileName || doc.fileName || doc.title);
+        closePasswordPrompt();
+        setToast({ message: `Decrypted & downloaded "${decrypted.fileName || doc.fileName}".`, type: 'success' });
+      } else if (mode === 'delete') {
+        await deleteDocument(docId, password);
+        closePasswordPrompt();
         navigate('/documents');
-      } catch (err) {
-        setToast({ message: err.message || 'Failed to delete document.', type: 'error' });
       }
+    } catch (err) {
+      setPromptState(prev => ({
+        ...prev,
+        loading: false,
+        error: err.message || 'Verification failed. Please check the password and try again.'
+      }));
     }
+  };
+
+  const handleDelete = () => {
+    openPasswordPrompt('delete');
   };
 
   const handleCopyText = (text) => {
@@ -237,14 +278,7 @@ export default function DocumentDetailPage() {
   const renewalGuide = RENEWAL_GUIDES[doc.id || doc._id];
   const isExpiring = doc.status === 'EXPIRING_SOON';
   const isExpired = doc.status === 'EXPIRED';
-
-  const authToken = localStorage.getItem('doctrack_token') || '';
-  const apiBaseUrl = (import.meta.env.VITE_API_URL || 'https://doctrack-ai.onrender.com/api').replace(/\/api\/?$/, '');
-  const authenticatedDownloadUrl = doc.fileUrl
-    ? (doc.fileUrl.startsWith('http')
-        ? (doc.fileUrl.includes('?') ? `${doc.fileUrl}&token=${authToken}` : `${doc.fileUrl}?token=${authToken}`)
-        : `${apiBaseUrl}${doc.fileUrl}?token=${authToken}`)
-    : null;
+  const hasStoredFile = doc.hasFile !== false;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.75rem', maxWidth: '1200px', margin: '0 auto' }}>
@@ -262,17 +296,28 @@ export default function DocumentDetailPage() {
 
         {/* Action Buttons */}
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-          {authenticatedDownloadUrl ? (
-            <a
-              href={authenticatedDownloadUrl}
-              target="_blank"
-              rel="noreferrer"
-              download
+          {hasStoredFile && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => openPasswordPrompt('preview')}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+            >
+              <Eye size={15} />
+              <span>{doc.isEncrypted ? 'Unlock & Preview' : 'Preview File'}</span>
+            </button>
+          )}
+
+          {hasStoredFile ? (
+            <button
+              type="button"
               className="btn btn-secondary btn-sm"
+              onClick={() => openPasswordPrompt('download')}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
             >
               <Download size={15} />
-              <span>Download File</span>
-            </a>
+              <span>{doc.isEncrypted ? 'Decrypt & Download' : 'Download File'}</span>
+            </button>
           ) : (
             <button
               type="button"
@@ -495,10 +540,11 @@ export default function DocumentDetailPage() {
                 <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{doc.category}</span>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem', padding: '0.5rem 0', borderBottom: '1px solid var(--border-subtle)' }}>
-                <span style={{ color: 'var(--text-muted)' }}>Storage Location:</span>
-                <code style={{ fontSize: '0.78rem', color: 'var(--brand-dark)' }}>
-                  {doc.fileUrl ? doc.fileUrl : 'server/uploads/ (Local Disk)'}
-                </code>
+                <span style={{ color: 'var(--text-muted)' }}>Storage Protection:</span>
+                <span style={{ fontSize: '0.8rem', fontWeight: 700, color: doc.isEncrypted ? '#047857' : 'var(--brand-dark)', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                  <Lock size={13} />
+                  {doc.isEncrypted ? `${doc.encryptionAlgo || 'AES-256-GCM'} Encrypted Vault` : 'Protected Backend Vault'}
+                </span>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem', padding: '0.5rem 0', borderBottom: '1px solid var(--border-subtle)' }}>
                 <span style={{ color: 'var(--text-muted)' }}>Indexed Date:</span>
@@ -1058,6 +1104,22 @@ export default function DocumentDetailPage() {
           </div>
         </div>
       )}
+
+      <PasswordPromptModal
+        isOpen={promptState.isOpen}
+        mode={promptState.mode}
+        document={doc}
+        loading={promptState.loading}
+        error={promptState.error}
+        onClose={closePasswordPrompt}
+        onSubmit={handlePasswordPromptSubmit}
+      />
+
+      <DecryptedPreviewModal
+        isOpen={previewState.isOpen}
+        previewData={previewState.data}
+        onClose={() => setPreviewState({ isOpen: false, data: null })}
+      />
 
       {toast && <Toast {...toast} onClose={() => setToast(null)} />}
     </div>

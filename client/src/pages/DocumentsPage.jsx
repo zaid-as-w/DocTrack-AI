@@ -10,14 +10,24 @@ import {
   Trash2,
   RefreshCw,
   AlertCircle,
-  Camera
+  Camera,
+  Download,
+  Lock
 } from 'lucide-react';
 import StatusPill from '../components/common/StatusPill';
 import EmptyState from '../components/common/EmptyState';
 import UploadModal from '../components/document/UploadModal';
-import { DEMO_CATEGORIES, DEMO_DOCUMENTS } from '../data/demoData';
+import PasswordPromptModal from '../components/document/PasswordPromptModal';
+import DecryptedPreviewModal from '../components/document/DecryptedPreviewModal';
+import { DEMO_CATEGORIES } from '../data/demoData';
 import Toast from '../components/common/Toast';
-import { getDocuments, deleteDocument } from '../services/api';
+import {
+  getDocuments,
+  deleteDocument,
+  previewEncryptedDocument,
+  downloadEncryptedDocument,
+  triggerBlobDownload
+} from '../services/api';
 
 export default function DocumentsPage() {
   const navigate = useNavigate();
@@ -34,9 +44,12 @@ export default function DocumentsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [toast, setToast] = useState(null);
-  const [deletingId, setDeletingId] = useState(null);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
   const [openWithCamera, setOpenWithCamera] = useState(false);
+
+  // Vault Password Prompt & Decrypted Preview Modal State
+  const [promptState, setPromptState] = useState({ isOpen: false, mode: 'preview', doc: null, loading: false, error: null });
+  const [previewState, setPreviewState] = useState({ isOpen: false, data: null });
 
   const fetchDocs = async () => {
     setLoading(true);
@@ -78,20 +91,55 @@ export default function DocumentsPage() {
     }
   }, [searchParams]);
 
-  const handleDelete = async (id, e) => {
-    e.stopPropagation();
+  const openPasswordPrompt = (mode, doc, e) => {
+    if (e) e.stopPropagation();
+    setPromptState({ isOpen: true, mode, doc, loading: false, error: null });
+  };
+
+  const closePasswordPrompt = () => {
+    setPromptState({ isOpen: false, mode: 'preview', doc: null, loading: false, error: null });
+  };
+
+  const handlePasswordPromptSubmit = async (password) => {
+    const { mode, doc } = promptState;
+    if (!doc) return;
+    const docId = doc.id || doc._id;
+
+    setPromptState(prev => ({ ...prev, loading: true, error: null }));
     try {
-      await deleteDocument(id);
-      setDocuments(prev => prev.filter(d => (d.id || d._id) !== id));
-      setDeletingId(null);
-      setToast({ message: 'Document deleted successfully.', type: 'success' });
+      if (mode === 'preview') {
+        const decrypted = await previewEncryptedDocument(docId, password);
+        closePasswordPrompt();
+        setPreviewState({ isOpen: true, data: decrypted });
+      } else if (mode === 'download') {
+        const decrypted = await downloadEncryptedDocument(docId, password);
+        triggerBlobDownload(decrypted.blob, decrypted.fileName || doc.fileName || doc.title);
+        closePasswordPrompt();
+        setToast({ message: `Decrypted & downloaded "${decrypted.fileName || doc.fileName}".`, type: 'success' });
+      } else if (mode === 'delete') {
+        await deleteDocument(docId, password);
+        setDocuments(prev => prev.filter(d => (d.id || d._id) !== docId));
+        closePasswordPrompt();
+        setToast({ message: 'Document deleted permanently.', type: 'success' });
+      }
     } catch (err) {
-      setToast({ message: err.message || 'Failed to delete document', type: 'error' });
+      setPromptState(prev => ({
+        ...prev,
+        loading: false,
+        error: err.message || 'Operation failed. Please check the password and try again.'
+      }));
     }
   };
 
   const handleUploadSuccess = (newDoc) => {
-    setDocuments(prev => [newDoc, ...prev]);
+    setDocuments(prev => {
+      const targetId = newDoc.id || newDoc._id;
+      const exists = prev.some(d => (d.id || d._id) === targetId);
+      if (exists) {
+        return prev.map(d => ((d.id || d._id) === targetId ? newDoc : d));
+      }
+      return [newDoc, ...prev];
+    });
   };
 
   const filteredDocuments = useMemo(() => {
@@ -169,7 +217,7 @@ export default function DocumentsPage() {
             style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}
           >
             <Plus size={18} strokeWidth={2.5} />
-            <span>Upload Document</span>
+            <span>Upload New File</span>
           </button>
         </div>
       </div>
@@ -319,7 +367,45 @@ export default function DocumentsPage() {
                         <FileText size={20} />
                       </div>
                       <div>
-                        <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{doc.title}</div>
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/documents/${doc.id || doc._id}`)}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            padding: 0,
+                            fontWeight: 600,
+                            color: 'var(--text-primary)',
+                            cursor: 'pointer',
+                            textAlign: 'left',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.4rem'
+                          }}
+                          title="Open document details & metadata"
+                        >
+                          <span>{doc.title}</span>
+                          {doc.isEncrypted && (
+                            <span
+                              title="AES-256-GCM Encrypted"
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '0.2rem',
+                                fontSize: '0.64rem',
+                                fontWeight: 700,
+                                padding: '1px 6px',
+                                borderRadius: 'var(--radius-pill)',
+                                backgroundColor: '#ECFDF5',
+                                color: '#047857',
+                                border: '1px solid #A7F3D0'
+                              }}
+                            >
+                              <Lock size={10} />
+                              <span>Locked</span>
+                            </span>
+                          )}
+                        </button>
                         <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                           {doc.docNumber || 'No official #'} • {doc.fileSize || 'Stored'}
                         </div>
@@ -392,66 +478,47 @@ export default function DocumentsPage() {
                     <StatusPill status={doc.processingStatus === 'processing' ? 'PROCESSING' : doc.status} />
                   </td>
                   <td style={{ textAlign: 'right' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '0.35rem' }}>
                       <button
                         type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => navigate(`/documents/${doc.id || doc._id}`)}
+                        className="btn btn-ghost btn-sm"
+                        title={doc.isEncrypted ? 'Unlock & Preview Secure File' : 'Preview Document'}
+                        aria-label={`Preview ${doc.title}`}
+                        onClick={(e) => {
+                          if (doc.hasFile !== false) {
+                            openPasswordPrompt('preview', doc, e);
+                          } else {
+                            navigate(`/documents/${doc.id || doc._id}`);
+                          }
+                        }}
+                        style={{ color: 'var(--text-secondary)', padding: '0.45rem' }}
                       >
-                        <Eye size={14} />
-                        <span>Inspect</span>
+                        <Eye size={16} />
                       </button>
 
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
-                        title="Delete Document"
-                        onClick={() => setDeletingId(doc.id || doc._id)}
+                        title={doc.isEncrypted ? 'Unlock & Download Original File' : 'Download Document'}
+                        aria-label={`Download ${doc.title}`}
+                        disabled={doc.hasFile === false}
+                        onClick={(e) => openPasswordPrompt('download', doc, e)}
+                        style={{ color: doc.hasFile === false ? 'var(--text-muted)' : '#2563EB', padding: '0.45rem' }}
+                      >
+                        <Download size={16} />
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        title={doc.isEncrypted ? 'Delete Protected Document (Password Required)' : 'Delete Document'}
+                        aria-label={`Delete ${doc.title}`}
+                        onClick={(e) => openPasswordPrompt('delete', doc, e)}
                         style={{ color: '#DC2626', padding: '0.45rem' }}
                       >
-                        <Trash2 size={15} />
+                        <Trash2 size={16} />
                       </button>
                     </div>
-
-                    {/* Inline Delete confirmation popover */}
-                    {deletingId === (doc.id || doc._id) && (
-                      <div
-                        style={{
-                          position: 'absolute',
-                          right: '2rem',
-                          marginTop: '0.5rem',
-                          backgroundColor: '#FFFFFF',
-                          border: '1px solid #FECACA',
-                          boxShadow: 'var(--shadow-lg)',
-                          borderRadius: 'var(--radius-md)',
-                          padding: '0.75rem',
-                          zIndex: 10,
-                          textAlign: 'left'
-                        }}
-                      >
-                        <div style={{ fontSize: '0.8rem', color: '#DC2626', fontWeight: 600, marginBottom: '0.4rem' }}>
-                          Confirm delete document?
-                        </div>
-                        <div style={{ display: 'flex', gap: '0.4rem' }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            style={{ backgroundColor: '#DC2626', color: '#FFFFFF', padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                            onClick={(e) => handleDelete(doc.id || doc._id, e)}
-                          >
-                            Delete
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                            onClick={() => setDeletingId(null)}
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    )}
                   </td>
                 </tr>
               ))}
@@ -469,6 +536,24 @@ export default function DocumentsPage() {
         }}
         onSuccess={handleUploadSuccess}
         initialCameraOpen={openWithCamera}
+      />
+
+      {/* Unlock / Download / Delete Password Dialog */}
+      <PasswordPromptModal
+        isOpen={promptState.isOpen}
+        mode={promptState.mode}
+        document={promptState.doc}
+        loading={promptState.loading}
+        error={promptState.error}
+        onClose={closePasswordPrompt}
+        onSubmit={handlePasswordPromptSubmit}
+      />
+
+      {/* In-Memory Decrypted Preview Viewer */}
+      <DecryptedPreviewModal
+        isOpen={previewState.isOpen}
+        previewData={previewState.data}
+        onClose={() => setPreviewState({ isOpen: false, data: null })}
       />
 
       {toast && <Toast {...toast} onClose={() => setToast(null)} />}

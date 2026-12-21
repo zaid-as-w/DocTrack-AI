@@ -1,6 +1,7 @@
 const Document = require('../models/Document');
 const ActivityLog = require('../models/ActivityLog');
 const { isDbConnected } = require('../config/db');
+const { sanitizeDocumentForClient } = require('../services/encryption.service');
 const { getDocuments } = require('../services/documentStore');
 const { getAlerts, getAlertSummary } = require('../services/alertStore');
 
@@ -146,7 +147,7 @@ const getStats = async (req, res, next) => {
       if (profileId && profileId !== 'all') query.profileId = profileId;
 
       docs = await Document.find(query)
-        .select('id _id title category categoryId docNumber profileId profileName expiryDate status daysLeft issueDate issuingAuthority verified uploadedAt updatedAt')
+        .select('id _id title category categoryId docNumber profileId profileName expiryDate status daysLeft issueDate issuingAuthority verified uploadedAt updatedAt isEncrypted fileName fileSize encryption.algorithm encryption.originalFileName')
         .sort({ updatedAt: -1 })
         .lean();
 
@@ -171,7 +172,8 @@ const getStats = async (req, res, next) => {
     // Filter urgent attention documents
     const urgentDocuments = docs
       .filter(d => d.status === 'EXPIRING_SOON' || d.status === 'EXPIRED')
-      .sort((a, b) => a.daysLeft - b.daysLeft);
+      .sort((a, b) => a.daysLeft - b.daysLeft)
+      .map(sanitizeDocumentForClient);
 
     // Compute Category Summary with percentages
     const categoryMap = {};
@@ -270,7 +272,7 @@ const getRecentDocuments = async (req, res, next) => {
       if (profileId && profileId !== 'all') query.profileId = profileId;
 
       docs = await Document.find(query)
-        .select('id _id title category categoryId docNumber profileId profileName expiryDate status daysLeft issueDate issuingAuthority verified uploadedAt updatedAt')
+        .select('id _id title category categoryId docNumber profileId profileName expiryDate status daysLeft issueDate issuingAuthority verified uploadedAt updatedAt isEncrypted fileName fileSize encryption.algorithm encryption.originalFileName')
         .sort({ uploadedAt: -1 })
         .limit(maxLimit)
         .lean();
@@ -288,10 +290,7 @@ const getRecentDocuments = async (req, res, next) => {
 
     res.setHeader('Cache-Control', 'private, max-age=5, stale-while-revalidate=15');
 
-    const normalizedDocs = (docs || []).map(d => ({
-      ...d,
-      id: d.id || (d._id ? d._id.toString() : undefined)
-    }));
+    const normalizedDocs = (docs || []).map(sanitizeDocumentForClient);
 
     return res.status(200).json({
       success: true,

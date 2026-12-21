@@ -79,6 +79,11 @@ function findUserById(id) {
   return db.users.find(u => u.id === id || u._id === id) || null;
 }
 
+function findUserByGoogleId(googleId) {
+  if (!googleId) return null;
+  return db.users.find(u => u.googleId && u.googleId === googleId) || null;
+}
+
 function findUserByResetToken(token) {
   if (!token) return null;
   const now = new Date();
@@ -95,7 +100,10 @@ function createUser(userData) {
     name: userData.name.trim(),
     email: userData.email.toLowerCase().trim(),
     phone: userData.phone ? userData.phone.trim() : '',
-    passwordHash: userData.passwordHash,
+    passwordHash: userData.passwordHash || '',
+    googleId: userData.googleId || undefined,
+    avatar: userData.avatar || '',
+    authProvider: userData.authProvider || 'local',
     resetPasswordToken: userData.resetPasswordToken || null,
     resetPasswordExpires: userData.resetPasswordExpires || null,
     onboardingCompleted: Boolean(userData.onboardingCompleted),
@@ -170,6 +178,7 @@ module.exports = {
   getAllUsers: () => db.users,
   findUserByEmail,
   findUserById,
+  findUserByGoogleId,
   findUserByResetToken,
   createUser,
   updateUser,

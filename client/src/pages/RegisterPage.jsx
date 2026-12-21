@@ -2,10 +2,25 @@ import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { ShieldCheck, Lock, Mail, User, Phone, AlertCircle, ArrowRight, CheckCircle2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import GoogleSignInButton from '../components/auth/GoogleSignInButton';
 
 export default function RegisterPage() {
   const navigate = useNavigate();
-  const { register } = useAuth();
+  const { register, googleLogin } = useAuth();
+  const [googleLoading, setGoogleLoading] = useState(false);
+
+  const handleGoogleCredential = async (credential) => {
+    setError(null);
+    setGoogleLoading(true);
+    try {
+      const res = await googleLogin(credential);
+      navigate(res.isNewUser ? '/onboarding' : '/', { replace: true });
+    } catch (err) {
+      setError(err.message || 'Google Sign-Up failed. Please try again.');
+    } finally {
+      setGoogleLoading(false);
+    }
+  };
 
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
@@ -288,6 +303,22 @@ export default function RegisterPage() {
             <ArrowRight size={16} />
           </button>
         </form>
+
+        {/* OR Divider + Google Sign-Up */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', margin: '1.15rem 0' }}>
+          <div style={{ flex: 1, height: '1px', backgroundColor: 'var(--border-light)' }} />
+          <span style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-muted)', letterSpacing: '0.06em' }}>
+            OR
+          </span>
+          <div style={{ flex: 1, height: '1px', backgroundColor: 'var(--border-light)' }} />
+        </div>
+
+        <GoogleSignInButton
+          onCredential={handleGoogleCredential}
+          onError={(msg) => setError(msg)}
+          disabled={loading || googleLoading}
+          label={googleLoading ? 'Verifying Google account...' : 'Sign up with Google'}
+        />
 
         {/* Login link */}
         <div style={{ textAlign: 'center', marginTop: '1.5rem', paddingTop: '1.25rem', borderTop: '1px solid var(--border-light)' }}>

@@ -83,6 +83,10 @@ const documentSchema = new mongoose.Schema(
     fileName: {
       type: String
     },
+    mimeType: {
+      type: String,
+      default: ''
+    },
     fileUrl: {
       type: String
     },
@@ -93,6 +97,46 @@ const documentSchema = new mongoose.Schema(
     cloudinaryPublicId: {
       type: String,
       default: ''
+    },
+    storageProvider: {
+      type: String,
+      enum: ['local', 'cloudinary', 'none'],
+      default: 'local'
+    },
+    storageResourceType: {
+      type: String,
+      default: 'raw'
+    },
+    storageDeliveryType: {
+      type: String,
+      default: 'authenticated'
+    },
+    encryptedLocalPath: {
+      type: String,
+      default: ''
+    },
+    isEncrypted: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+    encryption: {
+      algorithm: { type: String, default: '' },
+      kdf: { type: String, default: '' },
+      kdfParams: {
+        N: { type: Number },
+        r: { type: Number },
+        p: { type: Number },
+        keyLen: { type: Number }
+      },
+      salt: { type: String, default: '' },
+      iv: { type: String, default: '' },
+      authTag: { type: String, default: '' },
+      originalFileName: { type: String, default: '' },
+      originalMimeType: { type: String, default: '' },
+      originalFileSize: { type: Number, default: 0 },
+      encryptedFileSize: { type: Number, default: 0 },
+      version: { type: Number, default: 1 }
     },
     fileSize: {
       type: String

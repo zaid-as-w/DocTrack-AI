@@ -145,6 +145,7 @@ export default function WarrantiesPage() {
   });
   const [formSubmitting, setFormSubmitting] = useState(false);
   const [formError, setFormError] = useState(null);
+  const [billPassword, setBillPassword] = useState('');
 
   // Fetch Data
   const fetchData = async () => {
@@ -218,6 +219,7 @@ export default function WarrantiesPage() {
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
         setIsFormModalOpen(false);
+      setBillPassword('');
         setIsClaimModalOpen(false);
       }
     };
@@ -331,10 +333,16 @@ export default function WarrantiesPage() {
     setFormSubmitting(true);
     setFormError(null);
 
-    let docId = formData.documentId || null;
-    let fileUrl = formData.documentFileUrl || '';
+    if (billFile && (!billPassword || billPassword.length < 6)) {
+      setFormError('Please set a password (at least 6 characters) to encrypt the attached warranty bill.');
+      setFormSubmitting(false);
+      return;
+    }
 
-    // If new bill file was uploaded or snapped with camera, store it via document upload service
+    let docId = formData.documentId || null;
+    let fileUrl = '';
+
+    // If new bill file was uploaded or snapped with camera, encrypt & store via document upload service
     if (billFile) {
       setBillUploading(true);
       try {
@@ -344,13 +352,16 @@ export default function WarrantiesPage() {
         fd.append('category', 'Warranty Bills');
         fd.append('categoryId', 'warranty');
         fd.append('profileId', formData.profileId || 'self');
+        fd.append('documentPassword', billPassword);
         const uploadRes = await uploadDocument(fd);
         if (uploadRes && uploadRes.success && uploadRes.data) {
           docId = uploadRes.data.id || uploadRes.data._id || docId;
-          fileUrl = uploadRes.data.fileUrl || fileUrl;
         }
       } catch (uploadErr) {
-        console.warn('Bill upload notice:', uploadErr.message);
+        setFormError(uploadErr.message || 'Failed to encrypt and upload warranty invoice.');
+        setBillUploading(false);
+        setFormSubmitting(false);
+        return;
       } finally {
         setBillUploading(false);
       }
@@ -373,6 +384,7 @@ export default function WarrantiesPage() {
         await createWarranty(payload);
       }
       setIsFormModalOpen(false);
+      setBillPassword('');
       await fetchData();
     } catch (err) {
       setFormError(err.message || 'Failed to save warranty bill.');
@@ -1026,10 +1038,10 @@ export default function WarrantiesPage() {
                       type="button"
                       className="btn btn-secondary btn-sm"
                       onClick={() => {
-                        if (w.documentFileUrl) {
-                          window.open(w.documentFileUrl, '_blank');
-                        } else if (w.documentId) {
+                        if (w.documentId) {
                           navigate(`/documents/${w.documentId}`);
+                        } else if (w.documentFileUrl) {
+                          setToast({ message: 'Legacy warranty file link is protected. Please re-upload into the encrypted vault.', type: 'info' });
                         }
                       }}
                       style={{
@@ -1591,6 +1603,24 @@ export default function WarrantiesPage() {
                         <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '2px' }}>
                           {billFile ? `${(billFile.size / 1024).toFixed(1)} KB` : 'Uploaded & Vault Protected'}
                         </div>
+                        {billFile && (
+                          <input
+                            type="password"
+                            value={billPassword}
+                            onChange={(e) => setBillPassword(e.target.value)}
+                            placeholder="Set bill password (min 6 chars)"
+                            autoComplete="new-password"
+                            style={{
+                              marginTop: '0.45rem',
+                              width: '100%',
+                              maxWidth: '240px',
+                              padding: '0.35rem 0.6rem',
+                              fontSize: '0.78rem',
+                              borderRadius: 'var(--radius-sm)',
+                              border: '1px solid var(--border-light)'
+                            }}
+                          />
+                        )}
                       </div>
                     </div>
 

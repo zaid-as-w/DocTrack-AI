@@ -10,15 +10,15 @@
  * 7. Graceful error handling (storage preserved on email failure)
  */
 
-const { connectDB, disconnectDB } = require('./src/config/db');
-const User = require('./src/models/User');
-const Document = require('./src/models/Document');
-const emailService = require('./src/services/email.service');
+const { connectDB, disconnectDB } = require('../src/config/db');
+const User = require('../src/models/User');
+const Document = require('../src/models/Document');
+const emailService = require('../src/services/email.service');
 const {
   resolveUserContact,
   checkAndDispatchExpiryNotification,
   dispatchDocumentUploadedNotification
-} = require('./src/services/notificationService');
+} = require('../src/services/notificationService');
 
 async function runTestSuite() {
   console.log('================================================================');

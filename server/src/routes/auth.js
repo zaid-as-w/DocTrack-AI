@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { register, login, logout, getMe, completeOnboarding, forgotPassword, resetPassword, sendOtp, verifyOtpAndReset } = require('../controllers/authController');
+const { register, login, googleSignIn, logout, getMe, completeOnboarding, forgotPassword, resetPassword, sendOtp, verifyOtpAndReset } = require('../controllers/authController');
 const authenticateJWT = require('../middleware/auth');
 const { authRateLimiter, otpRateLimiter } = require('../middleware/rateLimiter');
 const { validateRegister, validateLogin, validateForgotPassword, validateResetPassword } = require('../middleware/validators');
@@ -17,6 +17,11 @@ router.post('/register', validateRegister, register);
 // @desc    Authenticate user and return JWT
 // @access  Public
 router.post('/login', validateLogin, login);
+
+// @route   POST /api/auth/google
+// @desc    Authenticate or register user via verified Google ID token
+// @access  Public
+router.post('/google', googleSignIn);
 
 // @route   POST /api/auth/forgot-password
 // @desc    Initiate password reset flow and send email link (legacy)

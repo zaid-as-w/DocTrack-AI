@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { loginUser, registerUser, getCurrentUser, completeOnboarding } from '../services/api';
+import { loginUser, registerUser, googleLoginUser, getCurrentUser, completeOnboarding } from '../services/api';
 
 const AuthContext = createContext(null);
 
@@ -75,6 +75,23 @@ export function AuthProvider({ children }) {
     }
   };
 
+  const googleLogin = async (credential) => {
+    setAuthError(null);
+    try {
+      const res = await googleLoginUser(credential);
+      if (res.success && res.token) {
+        localStorage.setItem('doctrack_token', res.token);
+        setToken(res.token);
+        setUser(res.user);
+        return res;
+      }
+      throw new Error(res.message || 'Google sign-in failed');
+    } catch (err) {
+      setAuthError(err.message || 'Failed to authenticate with Google');
+      throw err;
+    }
+  };
+
   const finishOnboarding = async () => {
     try {
       await completeOnboarding();
@@ -104,6 +121,7 @@ export function AuthProvider({ children }) {
     authError,
     login,
     register,
+    googleLogin,
     finishOnboarding,
     logout
   };

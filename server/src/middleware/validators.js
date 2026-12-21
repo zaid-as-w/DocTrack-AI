@@ -46,7 +46,22 @@ const sanitizeNoSql = (req, res, next) => {
  * This is safe output-encoding — it does NOT strip content, so no data is lost.
  * Applied to all string values across req.body before they reach controllers.
  */
-function escapeXss(val) {
+// Keys whose raw values must NEVER be HTML-escaped (passwords & cryptographic tokens)
+const XSS_EXEMPT_KEYS = new Set([
+  'password',
+  'documentPassword',
+  'confirmPassword',
+  'newPassword',
+  'currentPassword',
+  'credential',
+  'idToken',
+  'token'
+]);
+
+function escapeXss(val, key = '') {
+  if (key && XSS_EXEMPT_KEYS.has(key)) {
+    return val;
+  }
   if (typeof val === 'string') {
     return val
       .replace(/&/g, '&amp;')
@@ -63,7 +78,7 @@ function escapeXss(val) {
   if (val && typeof val === 'object') {
     const clean = {};
     for (const [k, v] of Object.entries(val)) {
-      clean[k] = escapeXss(v);
+      clean[k] = escapeXss(v, k);
     }
     return clean;
   }

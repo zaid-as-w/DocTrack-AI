@@ -20,7 +20,8 @@ import {
   Layers,
   ArrowUpRight,
   Receipt,
-  Camera
+  Camera,
+  Lock
 } from 'lucide-react';
 import StatCard from '../components/common/StatCard';
 import ProfileChip from '../components/common/ProfileChip';
@@ -490,8 +491,9 @@ export default function DashboardPage() {
                             <FileText size={16} />
                           </div>
                           <div>
-                            <div style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: '0.85rem' }}>
-                              {doc.title}
+                            <div style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                              <span>{doc.title}</span>
+                              {doc.isEncrypted && <Lock size={11} color="#047857" title="AES-256-GCM Encrypted" />}
                             </div>
                             <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                               {doc.docNumber || doc.profileName}

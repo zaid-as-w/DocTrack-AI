@@ -72,12 +72,123 @@ const uploadDocumentFile = async (filePath, options = {}) => {
 };
 
 /**
- * Delete a file from Cloudinary given its publicId or secure_url
- * 
+ * Upload an encrypted raw binary buffer directly to Cloudinary.
+ * Plaintext is NEVER uploaded. No URL is returned to clients.
+ *
+ * @param {Buffer} buffer - AES-256-GCM encrypted ciphertext buffer
+ * @param {Object} options - { folder, publicId, tags }
+ * @returns {Promise<{ success: boolean, url: string, publicId: string, resourceType: string, deliveryType: string, bytes: number }>}
+ */
+const uploadEncryptedBuffer = (buffer, options = {}) => {
+  return new Promise((resolve, reject) => {
+    if (!isCloudinaryConfigured) {
+      return reject(new Error('Cloudinary is not configured.'));
+    }
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+      return reject(new Error('Encrypted buffer is empty.'));
+    }
+
+    const folder = options.folder || 'doctrack/encrypted';
+    const publicId = options.publicId || `enc_${Date.now()}_${Math.round(Math.random() * 1e9)}.enc`;
+
+    const uploadStream = cloudinary.uploader.upload_stream(
+      {
+        folder,
+        public_id: publicId,
+        resource_type: 'raw',
+        type: 'authenticated',
+        overwrite: false,
+        tags: options.tags || ['doctrack', 'encrypted-vault']
+      },
+      (error, result) => {
+        if (error) {
+          console.error('[Cloudinary Encrypted Upload Error]', error.message);
+          return reject(new Error(`Cloudinary encrypted upload failed: ${error.message}`));
+        }
+        resolve({
+          success: true,
+          url: result.secure_url,
+          publicId: result.public_id,
+          resourceType: 'raw',
+          deliveryType: 'authenticated',
+          bytes: result.bytes
+        });
+      }
+    );
+
+    uploadStream.end(buffer);
+  });
+};
+
+/**
+ * Retrieve a stored file (encrypted raw or legacy image/raw) from Cloudinary strictly on the backend.
+ * Returns raw Buffer bytes. Never sends Cloudinary URLs to browsers.
+ *
+ * @param {Object} target - { publicId, url, resourceType, deliveryType }
+ * @returns {Promise<Buffer>}
+ */
+const downloadFileBuffer = async ({ publicId, url, resourceType = 'raw', deliveryType = 'authenticated' }) => {
+  if (!isCloudinaryConfigured) {
+    throw new Error('Cloudinary is not configured.');
+  }
+
+  let fetchUrl = '';
+  if (publicId) {
+    try {
+      // Generate short-lived signed backend download URL
+      fetchUrl = cloudinary.utils.private_download_url(publicId, '', {
+        resource_type: resourceType || 'raw',
+        type: deliveryType || 'authenticated',
+        expires_at: Math.floor(Date.now() / 1000) + 120
+      });
+    } catch {
+      fetchUrl = cloudinary.url(publicId, {
+        resource_type: resourceType || 'raw',
+        type: deliveryType || 'upload',
+        sign_url: deliveryType !== 'upload',
+        secure: true
+      });
+    }
+  } else if (url && url.startsWith('https://res.cloudinary.com')) {
+    fetchUrl = url;
+  }
+
+  if (!fetchUrl) {
+    throw new Error('No valid Cloudinary storage identifier found.');
+  }
+
+  let response = await fetch(fetchUrl);
+  // Fallback: if private_download_url returned 404/401 for an upload-type asset, try direct signed URL
+  if (!response.ok && publicId) {
+    const fallbackUrl = cloudinary.url(publicId, {
+      resource_type: resourceType || 'raw',
+      type: deliveryType || 'upload',
+      sign_url: true,
+      secure: true
+    });
+    response = await fetch(fallbackUrl);
+  }
+  // Fallback: legacy stored secure_url
+  if (!response.ok && url && url.startsWith('https://res.cloudinary.com')) {
+    response = await fetch(url);
+  }
+
+  if (!response.ok) {
+    throw new Error(`Failed to retrieve stored file from Cloudinary (HTTP ${response.status}).`);
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+  return Buffer.from(arrayBuffer);
+};
+
+/**
+ * Delete a file from Cloudinary given its publicId or secure_url, supporting raw/authenticated assets.
+ *
  * @param {string} publicIdOrUrl
+ * @param {Object} options - { resourceType, deliveryType }
  * @returns {Promise<{ success: boolean, result: string }>}
  */
-const deleteDocumentFile = async (publicIdOrUrl) => {
+const deleteDocumentFile = async (publicIdOrUrl, options = {}) => {
   if (!isCloudinaryConfigured || !publicIdOrUrl) {
     return { success: false, reason: 'Cloudinary not configured or empty target' };
   }
@@ -91,15 +202,15 @@ const deleteDocumentFile = async (publicIdOrUrl) => {
         // Not a Cloudinary file (e.g. local /uploads/ URL)
         return { success: false, reason: 'Not a Cloudinary URL' };
       }
-      // Extract segment between /upload/(v\d+/)? and extension
-      const urlParts = publicIdOrUrl.split('/upload/');
+      // Extract segment between /upload/ or /authenticated/ and extension
+      const splitToken = publicIdOrUrl.includes('/authenticated/') ? '/authenticated/' : '/upload/';
+      const urlParts = publicIdOrUrl.split(splitToken);
       if (urlParts.length > 1) {
         let postUpload = urlParts[1];
-        // Strip optional version prefix e.g. v1726000000/
-        postUpload = postUpload.replace(/^v\d+\//, '');
-        // Strip file extension if image
+        // Strip optional signature s--xxx--/ and version prefix v1726000000/
+        postUpload = postUpload.replace(/^s--[^/]+--\//, '').replace(/^v\d+\//, '');
         const extIdx = postUpload.lastIndexOf('.');
-        if (extIdx !== -1 && !postUpload.endsWith('.pdf')) {
+        if (extIdx !== -1 && !postUpload.endsWith('.pdf') && !postUpload.endsWith('.enc')) {
           publicId = postUpload.substring(0, extIdx);
         } else {
           publicId = postUpload;
@@ -107,13 +218,19 @@ const deleteDocumentFile = async (publicIdOrUrl) => {
       }
     }
 
-    const isRaw = publicId.endsWith('.pdf') || publicId.includes('.pdf');
-    const result = await cloudinary.uploader.destroy(publicId, {
-      resource_type: isRaw ? 'raw' : 'image'
-    });
+    const isRaw = options.resourceType === 'raw' || publicId.endsWith('.pdf') || publicId.includes('.pdf') || publicId.endsWith('.enc');
+    const destroyOpts = {
+      resource_type: isRaw ? 'raw' : (options.resourceType || 'image'),
+      invalidate: true
+    };
+    if (options.deliveryType) {
+      destroyOpts.type = options.deliveryType;
+    }
+
+    const result = await cloudinary.uploader.destroy(publicId, destroyOpts);
 
     return {
-      success: result.result === 'ok',
+      success: result.result === 'ok' || result.result === 'not found',
       result: result.result
     };
   } catch (error) {
@@ -125,5 +242,7 @@ const deleteDocumentFile = async (publicIdOrUrl) => {
 module.exports = {
   isConfigured: () => isCloudinaryConfigured,
   uploadDocumentFile,
+  uploadEncryptedBuffer,
+  downloadFileBuffer,
   deleteDocumentFile
 };

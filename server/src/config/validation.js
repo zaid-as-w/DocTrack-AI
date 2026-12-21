@@ -86,6 +86,9 @@ const validateConfig = () => {
     (config.twilio.authToken || (config.twilio.apiKey && config.twilio.apiSecret))
   );
 
+  // 7. Google Sign-In (OAuth 2.0 / GIS)
+  const hasGoogleAuth = Boolean(config.googleAuth?.clientId || (config.gmail?.clientId && !isPlaceholder(config.gmail.clientId)));
+
   const status = {
     isValid: errors.length === 0,
     isProduction: isProd,
@@ -99,7 +102,8 @@ const validateConfig = () => {
       gmail: hasGmail,
       ses: hasGmail, // backwards compatibility alias
       smtp: hasGmail, // backwards compatibility alias
-      twilio: hasTwilio
+      twilio: hasTwilio,
+      googleAuth: hasGoogleAuth
     }
   };
 
@@ -121,6 +125,7 @@ const printConfigBanner = () => {
   console.log(status.services.gemini ? '  ✓ Gemini configured' : '  - Gemini not configured (heuristic & rule NLP fallback active)');
   console.log(status.services.gmail ? `  ? Google Gmail API configured (${config.gmail?.user || 'OAuth2'})` : '  - Google Gmail API not configured (OAuth2 credentials missing)');
   console.log(status.services.twilio ? '  ✓ Twilio configured (SMS & Voice active)' : '  - Twilio not configured (SMS & Voice notifications disabled)');
+  console.log(status.services.googleAuth ? '  ✓ Google Sign-In OAuth configured' : '  - Google Sign-In not configured (GOOGLE_OAUTH_CLIENT_ID missing)');
   console.log('==================================================');
 
   if (status.errors.length > 0) {

@@ -121,31 +121,33 @@ const processDocument = async (docOrId, options = {}) => {
       processingError: ''
     });
 
-    // Step 2: Storage Sync (Cloudinary upload if configured and local file exists)
+    // Step 2: Storage Sync (SKIP for encrypted docs — ciphertext is already stored prior to queueing!)
     let filePath = options.filePath;
-    if (!filePath && doc.fileUrl && doc.fileUrl.startsWith('/uploads/')) {
-      filePath = path.join(__dirname, '../../', doc.fileUrl);
-    }
+    if (!doc.isEncrypted) {
+      if (!filePath && doc.fileUrl && doc.fileUrl.startsWith('/uploads/')) {
+        filePath = path.join(__dirname, '../../', doc.fileUrl);
+      }
 
-    if (filePath && fs.existsSync(filePath) && cloudinaryService.isConfigured()) {
-      try {
-        await saveDocUpdate(docId, { processingStage: 'storing' });
-        const cloudRes = await cloudinaryService.uploadDocumentFile(filePath, {
-          folder: `doctrack/${doc.userId || 'general'}/documents`
-        });
-        if (cloudRes && cloudRes.url) {
-          doc.fileUrl = cloudRes.url;
-          doc.cloudinaryUrl = cloudRes.url;
-          doc.cloudinaryPublicId = cloudRes.publicId || '';
-          await saveDocUpdate(docId, {
-            fileUrl: cloudRes.url,
-            cloudinaryUrl: cloudRes.url,
-            cloudinaryPublicId: cloudRes.publicId || ''
+      if (filePath && fs.existsSync(filePath) && cloudinaryService.isConfigured()) {
+        try {
+          await saveDocUpdate(docId, { processingStage: 'storing' });
+          const cloudRes = await cloudinaryService.uploadDocumentFile(filePath, {
+            folder: `doctrack/${doc.userId || 'general'}/documents`
           });
-          console.log(`[DocumentProcessingQueue] ☁️ Document uploaded to Cloudinary: ${cloudRes.url}`);
+          if (cloudRes && cloudRes.url) {
+            doc.fileUrl = cloudRes.url;
+            doc.cloudinaryUrl = cloudRes.url;
+            doc.cloudinaryPublicId = cloudRes.publicId || '';
+            await saveDocUpdate(docId, {
+              fileUrl: cloudRes.url,
+              cloudinaryUrl: cloudRes.url,
+              cloudinaryPublicId: cloudRes.publicId || ''
+            });
+            console.log(`[DocumentProcessingQueue] ☁️ Document uploaded to Cloudinary (stored privately).`);
+          }
+        } catch (cloudErr) {
+          console.warn(`[DocumentProcessingQueue] Cloudinary sync notice for ${docId}:`, cloudErr.message);
         }
-      } catch (cloudErr) {
-        console.warn(`[DocumentProcessingQueue] Cloudinary sync notice for ${docId}:`, cloudErr.message);
       }
     }
 
@@ -501,6 +503,24 @@ const processDocument = async (docOrId, options = {}) => {
       error: err.message
     };
   } finally {
+    // Always remove temporary plaintext files created for encrypted document OCR
+    if (options.deleteTempFileAfterProcessing && options.filePath) {
+      try {
+        if (fs.existsSync(options.filePath)) {
+          fs.unlinkSync(options.filePath);
+        }
+        // Also remove any extracted PDF sidecar image
+        const extractedSidecar = path.join(
+          path.dirname(options.filePath),
+          `${path.basename(options.filePath, path.extname(options.filePath))}_extracted.jpg`
+        );
+        if (fs.existsSync(extractedSidecar)) {
+          fs.unlinkSync(extractedSidecar);
+        }
+      } catch (cleanupErr) {
+        console.warn('[DocumentProcessingQueue] Temp plaintext cleanup warning:', cleanupErr.message);
+      }
+    }
     activeJobs.delete(docId);
   }
 };

@@ -12,10 +12,19 @@ const {
   calculateExpiryStatus
 } = require('../services/documentStore');
 const { ocrService } = require('../services/ocr');
-const { classificationService } = require('../services/classification');
 const cloudinaryService = require('../services/cloudinary.service');
+const {
+  validateDocumentPassword,
+  sanitizeDownloadFilename,
+  resolveMimeType,
+  encryptBuffer,
+  decryptBuffer,
+  sanitizeDocumentForClient
+} = require('../services/encryption.service');
 const { checkAndDispatchExpiryNotification, dispatchDocumentUploadedNotification } = require('../services/notificationService');
 const documentProcessingQueue = require('../services/documentProcessingQueue');
+
+const uploadsDir = path.resolve(__dirname, '../../uploads');
 
 /**
  * Format bytes to human-readable string
@@ -29,7 +38,82 @@ const formatFileSize = (bytes) => {
 };
 
 /**
- * Get all documents with optional filtering
+ * Fetch a document record owned by the authenticated user (full raw record incl. internal storage/crypto fields)
+ */
+const findOwnedDocumentRaw = async (id, userId) => {
+  if (isDbConnected()) {
+    const mongoose = require('mongoose');
+    if (mongoose.Types.ObjectId.isValid(id)) {
+      return Document.findOne({ _id: id, userId });
+    }
+    return Document.findOne({ $or: [{ id }, { docNumber: id }], userId });
+  }
+  return getLocalDocById(id, userId);
+};
+
+/**
+ * Retrieve raw stored bytes (encrypted ciphertext for encrypted docs, or original bytes for legacy docs)
+ * strictly on the backend. Never exposes storage URLs to clients.
+ */
+const fetchStoredFileBuffer = async (doc) => {
+  // 1. Cloudinary stored encrypted or legacy file
+  if (doc.cloudinaryPublicId || (doc.cloudinaryUrl && doc.cloudinaryUrl.includes('cloudinary.com')) || (doc.fileUrl && doc.fileUrl.includes('cloudinary.com'))) {
+    return cloudinaryService.downloadFileBuffer({
+      publicId: doc.cloudinaryPublicId || '',
+      url: doc.cloudinaryUrl || doc.fileUrl || '',
+      resourceType: doc.storageResourceType || (doc.isEncrypted ? 'raw' : undefined),
+      deliveryType: doc.storageDeliveryType || (doc.isEncrypted ? 'authenticated' : 'upload')
+    });
+  }
+
+  // 2. Local encrypted .enc file
+  if (doc.encryptedLocalPath) {
+    const safeName = path.basename(doc.encryptedLocalPath);
+    const encPath = path.resolve(uploadsDir, safeName);
+    if (fs.existsSync(encPath)) {
+      return fs.readFileSync(encPath);
+    }
+  }
+
+  // 3. Legacy local plaintext file in /uploads/
+  if (doc.fileUrl && doc.fileUrl.startsWith('/uploads/')) {
+    const safeName = path.basename(doc.fileUrl.replace('/uploads/', ''));
+    const localPath = path.resolve(uploadsDir, safeName);
+    if (fs.existsSync(localPath)) {
+      return fs.readFileSync(localPath);
+    }
+  }
+
+  const err = new Error('Stored file could not be located in the vault.');
+  err.statusCode = 404;
+  err.code = 'STORED_FILE_NOT_FOUND';
+  throw err;
+};
+
+/**
+ * Safely delete temporary plaintext file if it exists
+ */
+const safeUnlink = (filePath) => {
+  try {
+    if (filePath && fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch (e) {
+    console.warn('[DocumentController] File cleanup warning:', e.message);
+  }
+};
+
+/**
+ * Build RFC 5987 safe Content-Disposition header
+ */
+const buildContentDisposition = (dispositionType, filename) => {
+  const safeAscii = sanitizeDownloadFilename(filename).replace(/[^\x20-\x7E]/g, '_');
+  const encoded = encodeURIComponent(sanitizeDownloadFilename(filename));
+  return `${dispositionType}; filename="${safeAscii}"; filename*=UTF-8''${encoded}`;
+};
+
+/**
+ * Get all documents with optional filtering (sanitized — never leaks Cloudinary URLs or crypto metadata)
  * GET /api/documents
  */
 const getAllDocuments = async (req, res, next) => {
@@ -79,16 +163,13 @@ const getAllDocuments = async (req, res, next) => {
       }
     }
 
-    const normalizedDocs = (docs || []).map(d => ({
-      ...d,
-      id: d.id || (d._id ? d._id.toString() : undefined)
-    }));
+    const sanitizedDocs = (docs || []).map(sanitizeDocumentForClient);
 
-    res.setHeader('Cache-Control', 'private, max-age=5, stale-while-revalidate=15');
+    res.setHeader('Cache-Control', 'no-store, private');
     return res.status(200).json({
       success: true,
-      count: normalizedDocs.length,
-      data: normalizedDocs
+      count: sanitizedDocs.length,
+      data: sanitizedDocs
     });
   } catch (error) {
     next(error);
@@ -96,7 +177,7 @@ const getAllDocuments = async (req, res, next) => {
 };
 
 /**
- * Get single document by ID
+ * Get single document by ID (sanitized — never leaks Cloudinary URLs or crypto metadata)
  * GET /api/documents/:id
  */
 const getDocumentById = async (req, res, next) => {
@@ -114,18 +195,7 @@ const getDocumentById = async (req, res, next) => {
       });
     }
 
-    let doc = null;
-
-    if (isDbConnected()) {
-      const mongoose = require('mongoose');
-      if (mongoose.Types.ObjectId.isValid(id)) {
-        doc = await Document.findOne({ _id: id, userId }).lean();
-      } else {
-        doc = await Document.findOne({ $or: [{ id }, { docNumber: id }], userId }).lean();
-      }
-    } else {
-      doc = getLocalDocById(id, userId);
-    }
+    const doc = await findOwnedDocumentRaw(id, userId);
 
     if (!doc) {
       return res.status(404).json({
@@ -137,14 +207,9 @@ const getDocumentById = async (req, res, next) => {
       });
     }
 
-    const normalizedDoc = {
-      ...doc,
-      id: doc.id || (doc._id ? doc._id.toString() : undefined)
-    };
-
     return res.status(200).json({
       success: true,
-      data: normalizedDoc
+      data: sanitizeDocumentForClient(doc)
     });
   } catch (error) {
     next(error);
@@ -152,10 +217,18 @@ const getDocumentById = async (req, res, next) => {
 };
 
 /**
- * Upload and index a new document with automated OCR analysis & immediate threshold notification
+ * Upload and index a new document.
+ * When a file is uploaded, it MUST be protected with a document-specific password:
+ *  - Encrypted with AES-256-GCM + scrypt (unique salt & IV)
+ *  - Encrypted ciphertext uploaded to Cloudinary (resource_type: raw, authenticated) or local .enc fallback
+ *  - Original plaintext file is NEVER stored in Cloudinary and is deleted right after OCR finishes
  * POST /api/documents/upload & POST /api/documents
  */
 const uploadDocument = async (req, res, next) => {
+  let tempPlainPath = req.file ? req.file.path : null;
+  let tempEncLocalPath = null;
+  let deletePlainInCatch = true;
+
   try {
     const userId = req.user?.id;
     let {
@@ -163,7 +236,7 @@ const uploadDocument = async (req, res, next) => {
       category = 'Other Documents',
       categoryId = 'other',
       profileId = 'self',
-      profileName = 'Zaid (Self)',
+      profileName = 'Personal Vault',
       docNumber = '',
       holderName = '',
       dateOfBirth = '',
@@ -173,17 +246,39 @@ const uploadDocument = async (req, res, next) => {
       expiryDate = '',
       issuingAuthority = '',
       placeOfIssue = '',
-      summary = ''
+      summary = '',
+      documentPassword
     } = req.body;
 
-    // File metadata
+    // Require document-specific password for real uploaded files
+    let isEncrypted = false;
+    let encryptionMeta = null;
+    let cloudinaryUrl = '';
+    let cloudinaryPublicId = '';
+    let storageProvider = 'none';
+    let storageResourceType = 'raw';
+    let storageDeliveryType = 'authenticated';
+    let encryptedLocalPath = '';
     let fileName = 'manual_entry.pdf';
+    let mimeType = 'application/pdf';
     let fileUrl = '';
-    let fileSize = '1.2 MB';
+    let fileSize = '—';
 
     if (req.file) {
-      fileName = req.file.originalname;
-      fileUrl = `/uploads/${req.file.filename}`;
+      const pwdCheck = validateDocumentPassword(documentPassword);
+      if (!pwdCheck.valid) {
+        safeUnlink(tempPlainPath);
+        return res.status(400).json({
+          success: false,
+          status: 'error',
+          code: 'INVALID_DOCUMENT_PASSWORD',
+          errorCode: 'INVALID_DOCUMENT_PASSWORD',
+          message: pwdCheck.message
+        });
+      }
+
+      fileName = sanitizeDownloadFilename(req.file.originalname);
+      mimeType = resolveMimeType(req.file.mimetype, fileName);
       fileSize = formatFileSize(req.file.size);
 
       // If title not provided, auto-derive from original filename
@@ -191,9 +286,59 @@ const uploadDocument = async (req, res, next) => {
         const cleanName = fileName.replace(/\.[^/.]+$/, '').replace(/[_-]/g, ' ');
         title = cleanName.charAt(0).toUpperCase() + cleanName.slice(1);
       }
+
+      // Encrypt original file bytes with AES-256-GCM + scrypt
+      const plainBuffer = fs.readFileSync(req.file.path);
+      const encryptedResult = await encryptBuffer(plainBuffer, documentPassword, {
+        originalFileName: fileName,
+        originalMimeType: mimeType
+      });
+
+      isEncrypted = true;
+      encryptionMeta = encryptedResult.encryption;
+      // Clear reference to plaintext buffer promptly
+      plainBuffer.fill(0);
+
+      // Store encrypted ciphertext in Cloudinary (internal only) or fallback to encrypted local .enc file
+      if (cloudinaryService.isConfigured()) {
+        try {
+          const encPublicId = `enc_${Date.now()}_${Math.round(Math.random() * 1e9)}.enc`;
+          const cloudRes = await cloudinaryService.uploadEncryptedBuffer(encryptedResult.encryptedBuffer, {
+            folder: `doctrack/${userId || 'general'}/encrypted`,
+            publicId: encPublicId,
+            tags: ['doctrack', 'encrypted-vault']
+          });
+          cloudinaryUrl = cloudRes.url;
+          cloudinaryPublicId = cloudRes.publicId;
+          storageProvider = 'cloudinary';
+          storageResourceType = cloudRes.resourceType || 'raw';
+          storageDeliveryType = cloudRes.deliveryType || 'authenticated';
+        } catch (cloudErr) {
+          console.warn('[DocumentController] Cloudinary encrypted upload failed, falling back to local encrypted vault:', cloudErr.message);
+        }
+      }
+
+      if (storageProvider !== 'cloudinary') {
+        if (!fs.existsSync(uploadsDir)) {
+          fs.mkdirSync(uploadsDir, { recursive: true });
+        }
+        const safeBase = path.parse(fileName).name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 50) || 'doc';
+        const encFilename = `${safeBase}-${Date.now()}-${Math.round(Math.random() * 1e9)}.enc`;
+        tempEncLocalPath = path.resolve(uploadsDir, encFilename);
+        fs.writeFileSync(tempEncLocalPath, encryptedResult.encryptedBuffer);
+        encryptedLocalPath = encFilename;
+        storageProvider = 'local';
+        storageResourceType = 'raw';
+        storageDeliveryType = 'local';
+      }
+
+      // Never expose raw Cloudinary URL or local file path on encrypted documents
+      fileUrl = '';
     }
 
     if (!title || !title.trim()) {
+      safeUnlink(tempPlainPath);
+      safeUnlink(tempEncLocalPath);
       return res.status(400).json({
         success: false,
         message: 'Document title is required.'
@@ -241,12 +386,21 @@ const uploadDocument = async (req, res, next) => {
       placeOfIssue: placeOfIssue.trim(),
       needsVerification: !normalizedExpiryDate,
       fileName,
+      mimeType,
       fileUrl,
+      cloudinaryUrl,
+      cloudinaryPublicId,
+      storageProvider,
+      storageResourceType,
+      storageDeliveryType,
+      encryptedLocalPath,
+      isEncrypted,
+      ...(isEncrypted && encryptionMeta ? { encryption: encryptionMeta } : {}),
       fileSize,
       uploadedAt: new Date().toISOString(),
       verified: Boolean(normalizedExpiryDate),
       renewalRequired: status === 'EXPIRING_SOON' || status === 'EXPIRED',
-      summary: summary.trim() || `Stored document record for ${profileName}.`,
+      summary: summary.trim() || `Encrypted document stored securely under ${profileName}.`,
       ocrText: req.body.ocrText || '',
       ocrConfidence: req.body.ocrConfidence ? parseFloat(req.body.ocrConfidence) : null,
       ocrProcessed: false,
@@ -271,8 +425,8 @@ const uploadDocument = async (req, res, next) => {
       await ActivityLog.create({
         userId,
         type: 'UPLOAD',
-        title: `Document Uploaded: ${docPayload.title}`,
-        description: `Stored securely under ${docPayload.profileName}.`
+        title: `Encrypted Document Uploaded: ${docPayload.title}`,
+        description: `Encrypted (AES-256-GCM) and stored under ${docPayload.profileName}.`
       });
     } else {
       docPayload.id = `doc-${Date.now()}`;
@@ -281,7 +435,7 @@ const uploadDocument = async (req, res, next) => {
 
     const documentId = savedDoc._id ? savedDoc._id.toString() : savedDoc.id;
 
-    // Immediately dispatch upload notification and immediate expiry check for all documents
+    // Immediately dispatch upload notification and immediate expiry check
     setImmediate(() => {
       dispatchDocumentUploadedNotification({
         document: savedDoc,
@@ -299,30 +453,132 @@ const uploadDocument = async (req, res, next) => {
       }
     });
 
-    // Trigger asynchronous background processing pipeline for file uploads
+    // Trigger background OCR pipeline — temp plaintext file is deleted strictly inside queue finally()
     if (isAsync) {
+      deletePlainInCatch = false;
       documentProcessingQueue.enqueue(savedDoc, {
         user: req.user,
-        filePath: req.file ? req.file.path : null,
+        filePath: tempPlainPath,
+        deleteTempFileAfterProcessing: Boolean(isEncrypted && tempPlainPath),
         body: req.body
+      });
+    } else if (isEncrypted && tempPlainPath) {
+      safeUnlink(tempPlainPath);
+    }
+
+    const safeDoc = sanitizeDocumentForClient(savedDoc);
+
+    return res.status(201).json({
+      success: true,
+      message: isEncrypted
+        ? 'Document encrypted with AES-256-GCM and uploaded securely.'
+        : (isAsync ? 'Document uploaded successfully. Processing started.' : 'Document created successfully.'),
+      documentId,
+      processingStatus: safeDoc.processingStatus,
+      data: safeDoc
+    });
+  } catch (error) {
+    if (deletePlainInCatch) safeUnlink(tempPlainPath);
+    if (tempEncLocalPath && error.statusCode) safeUnlink(tempEncLocalPath);
+    next(error);
+  }
+};
+
+/**
+ * Shared backend decryption & streaming handler for preview (inline) and download (attachment).
+ * Never redirects to Cloudinary or returns storage URLs.
+ */
+const streamDecryptedDocument = async (req, res, next, dispositionType) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user?.id;
+    const password = req.body?.password;
+
+    if (!id || id === 'undefined' || id === 'null') {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_DOCUMENT_ID',
+        message: 'A valid document ID is required.'
       });
     }
 
-    // Return immediate HTTP 201 response (< 200ms)
-    return res.status(201).json({
-      success: true,
-      message: isAsync ? 'Document uploaded successfully. Processing started.' : 'Document created successfully.',
-      documentId,
-      processingStatus: savedDoc.processingStatus,
-      data: savedDoc
-    });
+    const doc = await findOwnedDocumentRaw(id, userId);
+    if (!doc) {
+      return res.status(404).json({
+        success: false,
+        code: 'DOCUMENT_NOT_FOUND',
+        message: 'Document not found.'
+      });
+    }
+
+    // Retrieve stored bytes internally from Cloudinary or local disk
+    let storedBuffer;
+    try {
+      storedBuffer = await fetchStoredFileBuffer(doc);
+    } catch (fetchErr) {
+      return res.status(fetchErr.statusCode || 502).json({
+        success: false,
+        code: fetchErr.code || 'STORAGE_RETRIEVAL_FAILED',
+        message: fetchErr.message || 'Could not retrieve stored file from vault.'
+      });
+    }
+
+    let outputBuffer = storedBuffer;
+    let outputFilename = sanitizeDownloadFilename(doc.encryption?.originalFileName || doc.fileName || `${doc.title || 'document'}.pdf`);
+    let outputMime = resolveMimeType(doc.encryption?.originalMimeType || doc.mimeType, outputFilename);
+
+    if (doc.isEncrypted) {
+      if (typeof password !== 'string' || password.length === 0) {
+        return res.status(400).json({
+          success: false,
+          code: 'DOCUMENT_PASSWORD_REQUIRED',
+          message: 'Please enter the document password to unlock this file.'
+        });
+      }
+
+      try {
+        outputBuffer = await decryptBuffer(storedBuffer, doc.encryption, password);
+      } catch (decErr) {
+        return res.status(decErr.statusCode || 401).json({
+          success: false,
+          code: decErr.code || 'INVALID_DOCUMENT_PASSWORD',
+          message: decErr.message || 'Incorrect document password. Please try again.'
+        });
+      } finally {
+        storedBuffer.fill(0);
+      }
+    }
+
+    res.setHeader('Content-Type', outputMime);
+    res.setHeader('Content-Disposition', buildContentDisposition(dispositionType, outputFilename));
+    res.setHeader('Content-Length', outputBuffer.length);
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Document-Filename', encodeURIComponent(outputFilename));
+    res.setHeader('X-Document-Mime', outputMime);
+
+    return res.status(200).send(outputBuffer);
   } catch (error) {
     next(error);
   }
 };
 
 /**
- * Get real-time document processing and OCR status
+ * Preview a document inline after password verification & decryption
+ * POST /api/documents/:id/preview
+ */
+const previewDocument = (req, res, next) => streamDecryptedDocument(req, res, next, 'inline');
+
+/**
+ * Download the original decrypted document directly as a browser attachment
+ * POST /api/documents/:id/download
+ */
+const downloadDocument = (req, res, next) => streamDecryptedDocument(req, res, next, 'attachment');
+
+/**
+ * Get real-time document processing and OCR status (sanitized)
  * GET /api/documents/:id/status
  */
 const getDocumentStatus = async (req, res, next) => {
@@ -339,18 +595,7 @@ const getDocumentStatus = async (req, res, next) => {
       });
     }
 
-    let doc = null;
-
-    if (isDbConnected()) {
-      const mongoose = require('mongoose');
-      if (mongoose.Types.ObjectId.isValid(id)) {
-        doc = await Document.findOne({ _id: id, userId });
-      } else {
-        doc = await Document.findOne({ $or: [{ id }, { docNumber: id }], userId });
-      }
-    } else {
-      doc = getLocalDocById(id, userId);
-    }
+    const doc = await findOwnedDocumentRaw(id, userId);
 
     if (!doc) {
       return res.status(404).json({
@@ -370,7 +615,7 @@ const getDocumentStatus = async (req, res, next) => {
       ocrStatus: doc.ocrStatus || 'completed',
       metadataStatus: doc.metadataStatus || 'completed',
       processingError: doc.processingError || '',
-      data: doc
+      data: sanitizeDocumentForClient(doc)
     });
   } catch (error) {
     next(error);
@@ -378,13 +623,16 @@ const getDocumentStatus = async (req, res, next) => {
 };
 
 /**
- * Retry or re-trigger document OCR analysis without re-uploading file
+ * Retry or re-trigger document OCR analysis without re-uploading file.
+ * For encrypted documents, password must be provided so the backend can decrypt securely into a short-lived temp file.
  * POST /api/documents/:id/retry-ocr & POST /api/documents/:id/process
  */
 const retryDocumentOCR = async (req, res, next) => {
+  let tempFilePath = null;
   try {
     const { id } = req.params;
     const userId = req.user?.id;
+    const password = req.body?.password;
 
     if (!id || id === 'undefined' || id === 'null') {
       return res.status(400).json({
@@ -395,18 +643,7 @@ const retryDocumentOCR = async (req, res, next) => {
       });
     }
 
-    let doc = null;
-
-    if (isDbConnected()) {
-      const mongoose = require('mongoose');
-      if (mongoose.Types.ObjectId.isValid(id)) {
-        doc = await Document.findOne({ _id: id, userId });
-      } else {
-        doc = await Document.findOne({ $or: [{ id }, { docNumber: id }], userId });
-      }
-    } else {
-      doc = getLocalDocById(id, userId);
-    }
+    let doc = await findOwnedDocumentRaw(id, userId);
 
     if (!doc) {
       return res.status(404).json({
@@ -419,7 +656,6 @@ const retryDocumentOCR = async (req, res, next) => {
 
     const docId = doc._id ? doc._id.toString() : doc.id;
 
-    // Check if already currently processing
     if (documentProcessingQueue.isProcessing(docId)) {
       return res.status(200).json({
         success: true,
@@ -429,7 +665,23 @@ const retryDocumentOCR = async (req, res, next) => {
       });
     }
 
-    // Reset processing status
+    if (doc.isEncrypted) {
+      if (typeof password !== 'string' || !password) {
+        return res.status(400).json({
+          success: false,
+          code: 'DOCUMENT_PASSWORD_REQUIRED',
+          message: 'Please enter the document password to unlock this file before re-running OCR.'
+        });
+      }
+      const encBuf = await fetchStoredFileBuffer(doc);
+      const plainBuf = await decryptBuffer(encBuf, doc.encryption, password);
+      encBuf.fill(0);
+      const ext = path.extname(doc.encryption?.originalFileName || doc.fileName || '.pdf') || '.pdf';
+      tempFilePath = path.resolve(uploadsDir, `tmp_ocr_${Date.now()}_${Math.round(Math.random() * 1e9)}${ext}`);
+      fs.writeFileSync(tempFilePath, plainBuf);
+      plainBuf.fill(0);
+    }
+
     const resetUpdates = {
       processingStatus: 'processing',
       processingStage: 'queued',
@@ -443,9 +695,10 @@ const retryDocumentOCR = async (req, res, next) => {
       doc = updateLocalDoc(docId, resetUpdates);
     }
 
-    // Enqueue background processing without blocking
     documentProcessingQueue.enqueue(doc, {
       user: req.user,
+      filePath: tempFilePath,
+      deleteTempFileAfterProcessing: Boolean(tempFilePath),
       isRetry: true
     });
 
@@ -454,15 +707,23 @@ const retryDocumentOCR = async (req, res, next) => {
       message: 'Document analysis retry started successfully.',
       documentId: docId,
       processingStatus: 'processing',
-      data: doc
+      data: sanitizeDocumentForClient(doc)
     });
   } catch (error) {
+    safeUnlink(tempFilePath);
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        code: error.code || 'OCR_RETRY_FAILED',
+        message: error.message
+      });
+    }
     next(error);
   }
 };
 
 /**
- * Update an existing document
+ * Update an existing document's metadata (never allows overwriting encryption or storage internals)
  * PUT /api/documents/:id
  */
 const updateDocument = async (req, res, next) => {
@@ -471,8 +732,19 @@ const updateDocument = async (req, res, next) => {
     const userId = req.user?.id;
     const updates = { ...req.body };
 
-    // Prevent changing document ownership
+    // Prevent changing ownership, encryption metadata, or internal storage pointers
     delete updates.userId;
+    delete updates.isEncrypted;
+    delete updates.encryption;
+    delete updates.cloudinaryUrl;
+    delete updates.cloudinaryPublicId;
+    delete updates.encryptedLocalPath;
+    delete updates.storageProvider;
+    delete updates.storageResourceType;
+    delete updates.storageDeliveryType;
+    delete updates.fileUrl;
+    delete updates.documentPassword;
+    delete updates.password;
 
     if (updates.expiryDate) {
       const normalizedExp = ocrService.normalizeDate(updates.expiryDate) || updates.expiryDate;
@@ -508,7 +780,6 @@ const updateDocument = async (req, res, next) => {
       });
     }
 
-    // Check if updated document entered expiry threshold
     if (updatedDoc.status === 'EXPIRING_SOON' || updatedDoc.status === 'EXPIRED') {
       const thresholdDays = parseInt(process.env.EXPIRY_REMINDER_THRESHOLD_DAYS || '30', 10);
       try {
@@ -523,7 +794,7 @@ const updateDocument = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       message: 'Document updated successfully.',
-      data: updatedDoc
+      data: sanitizeDocumentForClient(updatedDoc)
     });
   } catch (error) {
     next(error);
@@ -531,13 +802,16 @@ const updateDocument = async (req, res, next) => {
 };
 
 /**
- * Delete a document
+ * Delete a document securely:
+ * - For encrypted documents, verifies ownership AND document-specific password BEFORE deleting anything.
+ * - Deletes the stored Cloudinary encrypted asset first to avoid leaving inconsistent database records on failure.
  * DELETE /api/documents/:id
  */
 const deleteDocument = async (req, res, next) => {
   try {
     const { id } = req.params;
     const userId = req.user?.id;
+    const password = req.body?.password;
 
     if (!id || id === 'undefined' || id === 'null') {
       return res.status(400).json({
@@ -548,27 +822,8 @@ const deleteDocument = async (req, res, next) => {
       });
     }
 
-    let deleted = false;
-    let fileUrlToDelete = null;
-
-    if (isDbConnected()) {
-      const mongoose = require('mongoose');
-      const filter = mongoose.Types.ObjectId.isValid(id) ? { _id: id, userId } : { id, userId };
-      const doc = await Document.findOne(filter);
-      if (doc) {
-        fileUrlToDelete = doc.fileUrl;
-        await Document.findOneAndDelete(filter);
-        deleted = true;
-      }
-    } else {
-      const doc = getLocalDocById(id, userId);
-      if (doc) {
-        fileUrlToDelete = doc.fileUrl;
-        deleted = deleteLocalDoc(id);
-      }
-    }
-
-    if (!deleted) {
+    const doc = await findOwnedDocumentRaw(id, userId);
+    if (!doc) {
       return res.status(404).json({
         success: false,
         status: 'error',
@@ -578,28 +833,76 @@ const deleteDocument = async (req, res, next) => {
       });
     }
 
-    // Safely remove file on Cloudinary or local disk
-    if (fileUrlToDelete && (fileUrlToDelete.includes('cloudinary.com') || fileUrlToDelete.startsWith('https://res.cloudinary.com'))) {
+    // For encrypted documents: verify password via AES-256-GCM decryption BEFORE removing any data
+    if (doc.isEncrypted) {
+      if (typeof password !== 'string' || password.length === 0) {
+        return res.status(400).json({
+          success: false,
+          code: 'DOCUMENT_PASSWORD_REQUIRED',
+          message: 'Please enter the document password to confirm deletion.'
+        });
+      }
+
+      let storedBuffer = null;
       try {
-        await cloudinaryService.deleteDocumentFile(fileUrlToDelete);
-      } catch (e) {
-        console.warn('Failed to delete asset from Cloudinary:', e.message);
-      }
-    } else if (fileUrlToDelete && fileUrlToDelete.startsWith('/uploads/')) {
-      const fileName = fileUrlToDelete.replace('/uploads/', '');
-      const filePath = path.resolve(__dirname, '../../uploads', fileName);
-      if (fs.existsSync(filePath)) {
-        try {
-          fs.unlinkSync(filePath);
-        } catch (e) {
-          console.warn('Failed to delete file from uploads disk:', e.message);
+        storedBuffer = await fetchStoredFileBuffer(doc);
+        const checkDecrypted = await decryptBuffer(storedBuffer, doc.encryption, password);
+        checkDecrypted.fill(0);
+      } catch (verifyErr) {
+        // Distinguish wrong password from storage retrieval issue
+        if (verifyErr.code === 'INVALID_DOCUMENT_PASSWORD') {
+          return res.status(401).json({
+            success: false,
+            code: 'INVALID_DOCUMENT_PASSWORD',
+            message: 'Incorrect document password. Deletion cancelled.'
+          });
         }
+        return res.status(verifyErr.statusCode || 500).json({
+          success: false,
+          code: verifyErr.code || 'DELETE_VERIFICATION_FAILED',
+          message: verifyErr.message || 'Unable to verify document password for deletion.'
+        });
+      } finally {
+        if (storedBuffer) storedBuffer.fill(0);
       }
+    }
+
+    // 1. Delete from Cloudinary FIRST (abort DB deletion if Cloudinary fails on an encrypted cloud asset)
+    const cloudTarget = doc.cloudinaryPublicId || (doc.cloudinaryUrl && doc.cloudinaryUrl.includes('cloudinary.com') ? doc.cloudinaryUrl : null) || (doc.fileUrl && doc.fileUrl.includes('cloudinary.com') ? doc.fileUrl : null);
+    if (cloudTarget && cloudinaryService.isConfigured()) {
+      const cloudDelete = await cloudinaryService.deleteDocumentFile(cloudTarget, {
+        resourceType: doc.storageResourceType || (doc.isEncrypted ? 'raw' : undefined),
+        deliveryType: doc.storageDeliveryType || (doc.isEncrypted ? 'authenticated' : undefined)
+      });
+      if (!cloudDelete.success && doc.isEncrypted && cloudDelete.error) {
+        return res.status(502).json({
+          success: false,
+          code: 'STORAGE_DELETE_FAILED',
+          message: 'Failed to delete the encrypted file from cloud storage. No records were removed; please retry.'
+        });
+      }
+    }
+
+    // 2. Delete local encrypted .enc file or legacy local file if present
+    if (doc.encryptedLocalPath) {
+      safeUnlink(path.resolve(uploadsDir, path.basename(doc.encryptedLocalPath)));
+    }
+    if (doc.fileUrl && doc.fileUrl.startsWith('/uploads/')) {
+      safeUnlink(path.resolve(uploadsDir, path.basename(doc.fileUrl.replace('/uploads/', ''))));
+    }
+
+    // 3. Delete MongoDB / LocalDB record only after storage cleanup succeeds
+    if (isDbConnected()) {
+      const mongoose = require('mongoose');
+      const filter = mongoose.Types.ObjectId.isValid(id) ? { _id: id, userId } : { id, userId };
+      await Document.findOneAndDelete(filter);
+    } else {
+      deleteLocalDoc(id);
     }
 
     return res.status(200).json({
       success: true,
-      message: 'Document deleted successfully.'
+      message: 'Document and its stored encrypted file were deleted permanently.'
     });
   } catch (error) {
     next(error);
@@ -610,6 +913,8 @@ module.exports = {
   getAllDocuments,
   getDocumentById,
   uploadDocument,
+  previewDocument,
+  downloadDocument,
   updateDocument,
   deleteDocument,
   getDocumentStatus,

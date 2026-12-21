@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch --watch-path=src --watch-path=server.js server.js",
-    "test": "node test_gmail_email.js && node test_twilio_notifications.js"
+    "test": "node tests/test_gmail_email.js && node tests/test_twilio_notifications.js"
   },
   "keywords": [
     "doctrack",

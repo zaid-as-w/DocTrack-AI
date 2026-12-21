@@ -6,8 +6,8 @@
  */
 
 const assert = require('assert');
-const smsService = require('./src/services/sms.service');
-const { sendNotification } = require('./src/services/notificationService');
+const smsService = require('../src/services/sms.service');
+const { sendNotification } = require('../src/services/notificationService');
 
 let totalTests = 0;
 let passedTests = 0;
@@ -152,7 +152,7 @@ async function runTwilioTests() {
 
   // Test 4: Missing configuration fails with clear error and NO fake fallback
   try {
-    const config = require('./src/config/env');
+    const config = require('../src/config/env');
     const savedConfigSid = config.twilio.accountSid;
     const savedConfigAuth = config.twilio.authToken;
 

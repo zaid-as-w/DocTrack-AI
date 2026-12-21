@@ -72,7 +72,8 @@ app.use(cors({
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'Origin', 'X-Requested-With']
+  allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'Origin', 'X-Requested-With'],
+  exposedHeaders: ['Content-Disposition', 'Content-Length', 'X-Document-Filename', 'X-Document-Mime']
 }));
 
 // 3. General API Rate Limiting (protects against high-frequency flooding)
@@ -101,6 +102,15 @@ app.get('/uploads/:filename', authenticateJWT, async (req, res, next) => {
     const rawFilename = req.params.filename;
     // Strict path traversal mitigation: use only basename component
     const safeFilename = path.basename(rawFilename);
+    // Block direct serving of encrypted vault blobs
+    if (safeFilename.toLowerCase().endsWith('.enc')) {
+      return res.status(403).json({
+        success: false,
+        status: 'error',
+        code: 'ENCRYPTED_FILE_DIRECT_ACCESS_DENIED',
+        message: 'Encrypted documents cannot be accessed directly. Please use the authenticated decrypt endpoint.'
+      });
+    }
     const filePath = path.resolve(uploadsPath, safeFilename);
 
     // Reject any path that escapes the uploads directory

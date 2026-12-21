@@ -5,6 +5,8 @@ const {
   getAllDocuments,
   getDocumentById,
   uploadDocument,
+  previewDocument,
+  downloadDocument,
   updateDocument,
   deleteDocument,
   getDocumentStatus,
@@ -24,6 +26,14 @@ router.get('/', getAllDocuments);
 // @route   GET /api/documents/:id/status
 // @desc    Get real-time document background processing & OCR status
 router.get('/:id/status', validateIdParam('id'), authorizeDocumentOwner, getDocumentStatus);
+
+// @route   POST /api/documents/:id/preview
+// @desc    Verify document password, decrypt in backend memory, and stream original file inline for preview
+router.post('/:id/preview', validateIdParam('id'), authorizeDocumentOwner, previewDocument);
+
+// @route   POST /api/documents/:id/download
+// @desc    Verify document password, decrypt in backend memory, and stream original file as direct attachment download
+router.post('/:id/download', validateIdParam('id'), authorizeDocumentOwner, downloadDocument);
 
 // @route   GET /api/documents/:id
 // @desc    Get a specific document by ID (guarded by ownership and ID validation)

@@ -12,7 +12,7 @@ const api = axios.create({
   headers: {
     'Content-Type': 'application/json'
   },
-  timeout: 45000 // 45s allows smooth container wake-ups and network resilience
+  timeout: 60000 // 60s allows Render free-tier container wake-ups and large encrypted file transfers
 });
 
 // Request interceptor: attach Bearer token if present in localStorage
@@ -27,14 +27,30 @@ api.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
-// Response interceptor for clean error handling
+// Response interceptor for clean error handling (including Blob JSON error parsing)
 api.interceptors.response.use(
   (response) => response,
-  (error) => {
+  async (error) => {
     const status = error.response?.status || 500;
-    const data = error.response?.data || null;
+    let data = error.response?.data || null;
+
+    // Parse JSON error body when request used responseType: 'blob'
+    if (typeof Blob !== 'undefined' && data instanceof Blob && data.type && data.type.includes('application/json')) {
+      try {
+        const text = await data.text();
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
 
     let message = data?.message || error.message || 'Network error occurred';
+
+    if (error.code === 'ECONNABORTED') {
+      message = 'The server is taking too long to respond (it may be waking up). Please try again in a few seconds.';
+    } else if (!error.response && error.message === 'Network Error') {
+      message = 'Unable to reach the server. Please check your connection or retry in a moment if the server is waking up.';
+    }
 
     if (status === 401) {
       // Clear token on authentication expiry
@@ -75,6 +91,11 @@ export const loginUser = async (email, password) => {
 
 export const registerUser = async (name, email, password, phone) => {
   const response = await api.post('/auth/register', { name, email, password, phone });
+  return response.data;
+};
+
+export const googleLoginUser = async (credential) => {
+  const response = await api.post('/auth/google', { credential });
   return response.data;
 };
 
@@ -240,12 +261,95 @@ export const updateDocument = async (id, data) => {
   return response.data;
 };
 
-export const deleteDocument = async (id) => {
+export const deleteDocument = async (id, password = '') => {
   if (!id || id === 'undefined' || id === 'null') {
     throw new Error('Invalid document reference.');
   }
-  const response = await api.delete(`/documents/${id}`);
+  const config = password !== undefined && password !== null && password !== ''
+    ? { data: { password } }
+    : {};
+  const response = await api.delete(`/documents/${id}`, config);
   return response.data;
+};
+
+// Extract original filename from Content-Disposition or X-Document-Filename headers
+const extractFilenameFromHeaders = (headers, fallbackName = 'document') => {
+  const customHeader = headers?.['x-document-filename'];
+  if (customHeader) {
+    try {
+      return decodeURIComponent(customHeader);
+    } catch {
+      return customHeader;
+    }
+  }
+  const disp = headers?.['content-disposition'] || '';
+  const utfMatch = disp.match(/filename\*=UTF-8''([^;\r\n]+)/i);
+  if (utfMatch && utfMatch[1]) {
+    try {
+      return decodeURIComponent(utfMatch[1]);
+    } catch {
+      return utfMatch[1];
+    }
+  }
+  const asciiMatch = disp.match(/filename="?([^";\r\n]+)"?/i);
+  if (asciiMatch && asciiMatch[1]) return asciiMatch[1];
+  return fallbackName;
+};
+
+// Password-protected inline preview (returns decrypted Blob + metadata — zero Cloudinary URLs exposed)
+export const previewEncryptedDocument = async (id, password = '') => {
+  if (!id || id === 'undefined' || id === 'null') {
+    throw new Error('Invalid document reference.');
+  }
+  const response = await api.post(
+    `/documents/${id}/preview`,
+    { password },
+    { responseType: 'blob' }
+  );
+  const mimeType = response.headers?.['x-document-mime'] || response.headers?.['content-type'] || response.data?.type || 'application/octet-stream';
+  const fileName = extractFilenameFromHeaders(response.headers, 'document');
+  const blob = response.data instanceof Blob ? response.data : new Blob([response.data], { type: mimeType });
+  return {
+    blob: blob.type === mimeType ? blob : new Blob([blob], { type: mimeType }),
+    fileName,
+    mimeType,
+    size: blob.size
+  };
+};
+
+// Password-protected direct browser download (streams decrypted original bytes directly)
+export const downloadEncryptedDocument = async (id, password = '') => {
+  if (!id || id === 'undefined' || id === 'null') {
+    throw new Error('Invalid document reference.');
+  }
+  const response = await api.post(
+    `/documents/${id}/download`,
+    { password },
+    { responseType: 'blob' }
+  );
+  const mimeType = response.headers?.['x-document-mime'] || response.headers?.['content-type'] || response.data?.type || 'application/octet-stream';
+  const fileName = extractFilenameFromHeaders(response.headers, 'document');
+  const rawBlob = response.data instanceof Blob ? response.data : new Blob([response.data], { type: mimeType });
+  const typedBlob = rawBlob.type === mimeType ? rawBlob : new Blob([rawBlob], { type: mimeType });
+  return {
+    blob: typedBlob,
+    fileName,
+    mimeType,
+    size: typedBlob.size
+  };
+};
+
+// Helper to trigger browser file download from an in-memory Blob and revoke immediately after
+export const triggerBlobDownload = (blob, fileName = 'document') => {
+  const objectUrl = window.URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = fileName;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1500);
 };
 
 // Expiry Engine API methods

@@ -57,6 +57,16 @@ const config = {
   // Google Gemini AI
   geminiApiKey: cleanEnvStr(process.env.GEMINI_API_KEY),
 
+  // Google Sign-In (OAuth 2.0 / Google Identity Services)
+  googleAuth: {
+    clientId: cleanEnvStr(
+      process.env.GOOGLE_OAUTH_CLIENT_ID ||
+      process.env.GOOGLE_AUTH_CLIENT_ID ||
+      process.env.VITE_GOOGLE_CLIENT_ID ||
+      ''
+    )
+  },
+
   // Official Google Gmail API Configuration (OAuth2)
   gmail: {
     user: cleanEnvStr(process.env.GMAIL_USER),

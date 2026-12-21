@@ -7,12 +7,12 @@
  */
 
 const assert = require('assert');
-const emailService = require('./src/services/email.service');
+const emailService = require('../src/services/email.service');
 const {
   dispatchDocumentUploadedNotification,
   checkAndDispatchExpiryNotification,
   checkAndDispatchWarrantyExpiryNotification
-} = require('./src/services/notificationService');
+} = require('../src/services/notificationService');
 
 let totalTests = 0;
 let passedTests = 0;

@@ -21,6 +21,7 @@ server/audit_*.js
 server/verify_*.js
 server/health_check.js
 test_*.js
+!server/tests/test_*.js
 audit_*.js
 verify_*.js
 health_check.js

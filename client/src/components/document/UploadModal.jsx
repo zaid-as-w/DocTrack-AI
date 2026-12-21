@@ -22,7 +22,10 @@ import {
   Plus,
   Clock,
   ArrowRight,
-  Camera
+  Camera,
+  Lock,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import CameraCaptureModal from '../common/CameraCaptureModal';
 import { useProfiles } from '../../context/ProfileContext';
@@ -98,6 +101,8 @@ export default function UploadModal({ isOpen, onClose, onSuccess, initialProfile
   const [showRawText, setShowRawText] = useState(false);
   const [error, setError] = useState(null);
   const [uploadConsent, setUploadConsent] = useState(true);
+  const [documentPassword, setDocumentPassword] = useState('');
+  const [showDocPassword, setShowDocPassword] = useState(false);
   const [isEditingInReview, setIsEditingInReview] = useState(false);
   const [savingUpdates, setSavingUpdates] = useState(false);
 
@@ -191,6 +196,8 @@ export default function UploadModal({ isOpen, onClose, onSuccess, initialProfile
     setProcessingStage('queued');
     setProcessingError(null);
     setError(null);
+    setDocumentPassword('');
+    setShowDocPassword(false);
     setSubmitting(false);
     setIsRetrying(false);
     setIsEditingInReview(false);
@@ -350,6 +357,14 @@ export default function UploadModal({ isOpen, onClose, onSuccess, initialProfile
       return;
     }
 
+    // Require document-specific encryption password for uploaded files
+    if (selectedFile) {
+      if (!documentPassword || documentPassword.length < 6) {
+        setError('Please set a document password (at least 6 characters) to encrypt this file.');
+        return;
+      }
+    }
+
     setSubmitting(true);
     setError(null);
 
@@ -375,6 +390,7 @@ export default function UploadModal({ isOpen, onClose, onSuccess, initialProfile
         formData.append('placeOfIssue', placeOfIssue.trim());
         formData.append('summary', summary.trim());
         formData.append('sensitivity', sensitivity);
+        formData.append('documentPassword', documentPassword);
         formData.append('isAsync', 'true');
 
         res = await uploadDocument(formData);
@@ -698,7 +714,9 @@ export default function UploadModal({ isOpen, onClose, onSuccess, initialProfile
                     {selectedFile.name}
                   </div>
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                    {(selectedFile.size / 1024).toFixed(1)} KB • Click to choose a different file or photo
+                    {selectedFile.size >= 1024 * 1024
+                      ? `${(selectedFile.size / (1024 * 1024)).toFixed(2)} MB`
+                      : `${(selectedFile.size / 1024).toFixed(1)} KB`} • Click to choose a different file or photo
                   </div>
                 </div>
               ) : selectedTemplate ? (
@@ -945,6 +963,79 @@ export default function UploadModal({ isOpen, onClose, onSuccess, initialProfile
                 </span>
               </div>
 
+              {/* Document-Specific Encryption Password (Required for File Uploads) */}
+              {selectedFile && (
+                <div
+                  style={{
+                    padding: '1rem',
+                    borderRadius: 'var(--radius-md)',
+                    backgroundColor: '#F8FAFC',
+                    border: '1px solid #CBD5E1'
+                  }}
+                >
+                  <label
+                    htmlFor="upload-document-password"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '0.4rem',
+                      fontSize: '0.78rem',
+                      fontWeight: 800,
+                      letterSpacing: '0.03em',
+                      textTransform: 'uppercase',
+                      color: 'var(--text-primary)',
+                      marginBottom: '0.5rem'
+                    }}
+                  >
+                    <Lock size={14} color="#2563EB" />
+                    <span>Locker Password (Required — min. 6 characters)</span>
+                  </label>
+                  <div
+                    className="search-container"
+                    style={{
+                      width: '100%',
+                      backgroundColor: '#FFFFFF',
+                      padding: '0.6rem 0.85rem',
+                      border: '1px solid var(--border-light)',
+                      borderRadius: 'var(--radius-md)'
+                    }}
+                  >
+                    <Lock size={15} color="var(--text-muted)" />
+                    <input
+                      id="upload-document-password"
+                      type={showDocPassword ? 'text' : 'password'}
+                      placeholder="Set a unique password to encrypt this file"
+                      value={documentPassword}
+                      onChange={(e) => setDocumentPassword(e.target.value)}
+                      autoComplete="new-password"
+                      required
+                      minLength={6}
+                      className="search-input"
+                      style={{ fontSize: '0.88rem' }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowDocPassword(prev => !prev)}
+                      aria-label={showDocPassword ? 'Hide document password' : 'Show document password'}
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        color: 'var(--text-muted)',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        padding: 0
+                      }}
+                    >
+                      {showDocPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
+                  <p style={{ fontSize: '0.74rem', color: 'var(--text-muted)', margin: '0.45rem 0 0', lineHeight: 1.45 }}>
+                    We never store your raw password. It is used in <strong>scrypt</strong> key derivation for <strong>AES-256-GCM</strong> encryption before cloud upload. <strong>If forgotten, this file cannot be decrypted.</strong>
+                  </p>
+                </div>
+              )}
+
               {/* Mandatory Legal Consent */}
               <div
                 style={{
@@ -1006,12 +1097,12 @@ export default function UploadModal({ isOpen, onClose, onSuccess, initialProfile
                   {submitting ? (
                     <>
                       <RefreshCw size={16} className="animate-spin" />
-                      <span>Uploading...</span>
+                      <span>{selectedFile ? 'Encrypting & Uploading...' : 'Uploading...'}</span>
                     </>
                   ) : (
                     <>
-                      <UploadCloud size={16} />
-                      <span>Upload & Start Analysis</span>
+                      {selectedFile ? <Lock size={16} /> : <UploadCloud size={16} />}
+                      <span>{selectedFile ? 'Encrypt & Upload' : 'Upload & Start Analysis'}</span>
                     </>
                   )}
                 </button>

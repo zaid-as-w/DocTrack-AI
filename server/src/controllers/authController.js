@@ -7,6 +7,7 @@ const { isDbConnected } = require('../config/db');
 const { jwtSecret, jwtExpiresIn } = require('../config/env');
 const emailService = require('../services/email.service');
 const localDb = require('../services/localDb');
+const { verifyGoogleIdToken } = require('../services/googleAuth.service');
 
 // SECURITY constants
 const BCRYPT_ROUNDS = 12;
@@ -216,6 +217,15 @@ const login = async (req, res, next) => {
       });
     }
 
+    // Prevent password login attempt on Google-only accounts without a local password
+    if (!userRecord.passwordHash) {
+      return res.status(401).json({
+        success: false,
+        code: 'GOOGLE_ACCOUNT_ONLY',
+        message: 'This account uses Google Sign-In. Please continue with Google, or set a password via Forgot Password.'
+      });
+    }
+
     // Verify password hash with bcrypt
     const isMatch = await bcrypt.compare(password, userRecord.passwordHash);
     if (!isMatch) {
@@ -279,11 +289,181 @@ const login = async (req, res, next) => {
         name: userRecord.name,
         email: userRecord.email,
         phone: userRecord.phone || '',
+        avatar: userRecord.avatar || '',
+        authProvider: userRecord.authProvider || 'local',
         onboardingCompleted: true
       },
       profiles: userProfiles
     });
   } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Authenticate or register using a verified Google Identity Services ID token
+ * POST /api/auth/google
+ */
+const googleSignIn = async (req, res, next) => {
+  try {
+    const idToken = req.body?.credential || req.body?.idToken;
+    if (!idToken || typeof idToken !== 'string') {
+      return res.status(400).json({
+        success: false,
+        code: 'MISSING_GOOGLE_TOKEN',
+        message: 'Google ID token credential is required.'
+      });
+    }
+
+    // Cryptographically verify Google ID token signature, issuer, expiry, audience & verified email
+    const googleProfile = await verifyGoogleIdToken(idToken);
+    const normalizedEmail = googleProfile.email;
+
+    let userRecord = null;
+    let userId = null;
+    let isNewUser = false;
+
+    if (isDbConnected()) {
+      // 1. Look up by verified Google sub first
+      let dbUser = await User.findOne({ googleId: googleProfile.googleId });
+
+      // 2. If not linked yet, look up by verified email to safely link existing account (no duplicates)
+      if (!dbUser) {
+        dbUser = await User.findOne({ email: normalizedEmail });
+        if (dbUser) {
+          dbUser.googleId = googleProfile.googleId;
+          dbUser.authProvider = dbUser.passwordHash ? 'both' : 'google';
+          if (!dbUser.avatar && googleProfile.picture) {
+            dbUser.avatar = googleProfile.picture;
+          }
+          await dbUser.save();
+        }
+      }
+
+      // 3. Create new account if none exists
+      if (!dbUser) {
+        isNewUser = true;
+        dbUser = await User.create({
+          name: googleProfile.name,
+          email: normalizedEmail,
+          phone: '',
+          passwordHash: '',
+          googleId: googleProfile.googleId,
+          avatar: googleProfile.picture || '',
+          authProvider: 'google',
+          onboardingCompleted: true
+        });
+      }
+
+      userRecord = dbUser;
+      userId = dbUser._id.toString();
+    } else {
+      // Persistent Local DB fallback
+      let localUser = localDb.findUserByGoogleId(googleProfile.googleId);
+      if (!localUser) {
+        localUser = localDb.findUserByEmail(normalizedEmail);
+        if (localUser) {
+          localUser = localDb.updateUser(localUser.id, {
+            googleId: googleProfile.googleId,
+            authProvider: localUser.passwordHash ? 'both' : 'google',
+            avatar: localUser.avatar || googleProfile.picture || ''
+          });
+        }
+      }
+
+      if (!localUser) {
+        isNewUser = true;
+        localUser = localDb.createUser({
+          name: googleProfile.name,
+          email: normalizedEmail,
+          phone: '',
+          passwordHash: '',
+          googleId: googleProfile.googleId,
+          avatar: googleProfile.picture || '',
+          authProvider: 'google',
+          onboardingCompleted: true
+        });
+      }
+
+      userRecord = localUser;
+      userId = localUser.id;
+    }
+
+    // Ensure primary vault profile exists for this user
+    let userProfiles = [];
+    if (isDbConnected()) {
+      userProfiles = await Profile.find({ userId });
+      if (userProfiles.length === 0) {
+        const defaultProfile = await Profile.create({
+          userId,
+          name: userRecord.name ? userRecord.name.trim() : 'Personal Vault',
+          type: 'self',
+          relation: 'Self',
+          icon: 'User',
+          description: 'Primary personal document vault',
+          isPrimary: true
+        });
+        userProfiles = [defaultProfile];
+      }
+    } else {
+      userProfiles = localDb.getProfilesByUserId(userId);
+      if (userProfiles.length === 0) {
+        const defaultProfile = localDb.createProfile({
+          userId,
+          name: userRecord.name ? userRecord.name.trim() : 'Personal Vault',
+          type: 'self',
+          relation: 'Self',
+          icon: 'User',
+          description: 'Primary personal document vault',
+          isPrimary: true
+        });
+        userProfiles = [defaultProfile];
+      }
+    }
+
+    // Issue normal DocTrack AI JWT session token
+    const token = jwt.sign(
+      {
+        id: userId,
+        email: userRecord.email,
+        name: userRecord.name,
+        phone: userRecord.phone || '',
+        onboardingCompleted: true
+      },
+      jwtSecret,
+      { expiresIn: jwtExpiresIn || '7d' }
+    );
+
+    if (isNewUser) {
+      emailService.sendWelcomeEmail({ name: userRecord.name, email: userRecord.email }).catch(err => {
+        console.warn('[Welcome Email Notice] Could not dispatch welcome email:', err.message);
+      });
+    }
+
+    return res.status(isNewUser ? 201 : 200).json({
+      success: true,
+      isNewUser,
+      message: isNewUser ? 'Google account registered and vault created.' : 'Signed in with Google successfully.',
+      token,
+      user: {
+        id: userId,
+        name: userRecord.name,
+        email: userRecord.email,
+        phone: userRecord.phone || '',
+        avatar: userRecord.avatar || '',
+        authProvider: userRecord.authProvider || 'google',
+        onboardingCompleted: true
+      },
+      profiles: userProfiles
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        code: error.code || 'GOOGLE_AUTH_FAILED',
+        message: error.message
+      });
+    }
     next(error);
   }
 };
@@ -726,6 +906,7 @@ const verifyOtpAndReset = async (req, res, next) => {
 module.exports = {
   register,
   login,
+  googleSignIn,
   logout,
   getMe,
   completeOnboarding,

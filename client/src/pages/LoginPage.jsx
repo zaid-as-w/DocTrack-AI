@@ -2,14 +2,34 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { ShieldCheck, Lock, Mail, User, Phone, Eye, EyeOff, AlertCircle, Sparkles, ArrowRight, CheckSquare, RefreshCw } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { sendOtp } from '../services/api';
+import { sendOtp, checkHealth } from '../services/api';
+import GoogleSignInButton from '../components/auth/GoogleSignInButton';
 import Footer from '../components/layout/Footer';
 import CookieBanner from '../components/common/CookieBanner';
 
 export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { login, register } = useAuth();
+  const { login, register, googleLogin } = useAuth();
+  const [googleLoading, setGoogleLoading] = useState(false);
+
+  // Silent warm-up ping so Render free-tier wakes up while the user enters credentials
+  useEffect(() => {
+    checkHealth().catch(() => {});
+  }, []);
+
+  const handleGoogleCredential = async (credential) => {
+    setError(null);
+    setGoogleLoading(true);
+    try {
+      const res = await googleLogin(credential);
+      navigate(res.isNewUser ? '/onboarding' : redirectPath, { replace: true });
+    } catch (err) {
+      setError(err.message || 'Google Sign-In failed. Please try again.');
+    } finally {
+      setGoogleLoading(false);
+    }
+  };
   const formRef = useRef(null);
 
   const [isRegisterMode, setIsRegisterMode] = useState(false);
@@ -545,6 +565,22 @@ export default function LoginPage() {
             </p>
           )}
         </form>
+
+        {/* OR Divider + Google Sign-In */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', margin: '1.15rem 0' }}>
+          <div style={{ flex: 1, height: '1px', backgroundColor: 'var(--border-light)' }} />
+          <span style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-muted)', letterSpacing: '0.06em' }}>
+            OR
+          </span>
+          <div style={{ flex: 1, height: '1px', backgroundColor: 'var(--border-light)' }} />
+        </div>
+
+        <GoogleSignInButton
+          onCredential={handleGoogleCredential}
+          onError={(msg) => setError(msg)}
+          disabled={loading || googleLoading}
+          label={googleLoading ? 'Verifying Google account...' : (isRegisterMode ? 'Sign up with Google' : 'Sign in with Google')}
+        />
 
         {/* Toggle link */}
         <div style={{ textAlign: 'center', marginTop: '1.5rem', paddingTop: '1.25rem', borderTop: '1px solid var(--border-light)' }}>

@@ -34,7 +34,7 @@ const securityHeaders = (req, res, next) => {
     `style-src 'self' 'unsafe-inline' https://fonts.googleapis.com`,
     `font-src 'self' https://fonts.gstatic.com data:`,
     `img-src 'self' data: blob: https://${cloudinaryHost}`,
-    `connect-src 'self' ${CLIENT_ORIGIN} https://${cloudinaryHost} https://api.fast2sms.com https://api.twilio.com`,
+    `connect-src 'self' ${CLIENT_ORIGIN} https://${cloudinaryHost} https://accounts.google.com https://api.fast2sms.com https://api.twilio.com`,
     `media-src 'self' blob: https://${cloudinaryHost}`,
     `object-src 'none'`,
     `base-uri 'self'`,
@@ -48,8 +48,8 @@ const securityHeaders = (req, res, next) => {
   res.setHeader('Permissions-Policy', `geolocation=(), camera=(self "${CLIENT_ORIGIN}"), microphone=(), payment=(), clipboard-read=(), clipboard-write=()`);
 
   // Cross-Origin policies
-  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-  res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 
   next();
 };

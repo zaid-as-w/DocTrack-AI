@@ -13,11 +13,9 @@ uploads/*
 data/*.json
 !data/.gitkeep
 
-# Scratch test and diagnostic scripts
+# Scratch test and diagnostic scripts (tracked tests live in tests/)
 test_*.js
-!test_gmail_email.js
-!test_email_notifications_e2e.js
-!test_twilio_notifications.js
+!tests/test_*.js
 audit_*.js
 verify_*.js
 health_check.js
