@@ -151,16 +151,52 @@ const verifyGmailConnection = async () => {
   }
 
   try {
-    const client = getGmailClient();
-    const res = await client.users.getProfile({ userId: 'me' });
-    const verifiedEmail = res.data?.emailAddress || getGmailUser();
-    console.log(`[Email Service] ✔ Gmail API OAuth2 verified successfully (Authenticated User: ${verifiedEmail})`);
+    // Preserve getProfile handshake for mocked test clients
+    if (customGmailClient) {
+      const res = await customGmailClient.users.getProfile({ userId: 'me' });
+      const verifiedEmail = res.data?.emailAddress || getGmailUser();
+      console.log(`[Email Service] ✔ Gmail API OAuth2 verified successfully (Authenticated User: ${verifiedEmail})`);
+      return true;
+    }
+
+    // For live OAuth2 clients, validate refresh token + granted scopes without requiring gmail.readonly
+    // (users.getProfile fails with 403 when token is scoped strictly to gmail.send)
+    const oauth2Client = createOAuth2Client();
+    if (!oauth2Client) {
+      return false;
+    }
+
+    const tokenRes = await oauth2Client.getAccessToken();
+    const accessToken = tokenRes?.token;
+    if (!accessToken) {
+      console.warn('[Email Service Warning] Gmail API OAuth2 failed to issue an access token.');
+      return false;
+    }
+
+    const info = await oauth2Client.getTokenInfo(accessToken);
+    const scopes = Array.isArray(info?.scopes) ? info.scopes : [];
+    const canSend = scopes.some((s) =>
+      s === 'https://www.googleapis.com/auth/gmail.send' ||
+      s === 'https://mail.google.com/' ||
+      s === 'https://www.googleapis.com/auth/gmail.modify' ||
+      s === 'https://www.googleapis.com/auth/gmail.compose'
+    );
+
+    if (!canSend) {
+      console.warn('[Email Service Warning] Gmail API OAuth2 token is missing the gmail.send scope. Granted scopes:', scopes.join(', ') || 'none');
+      return false;
+    }
+
+    const verifiedEmail = info?.email || getGmailUser();
+    console.log(`[Email Service] ✔ Gmail API OAuth2 verified successfully (Authenticated User: ${verifiedEmail}, Scope: gmail.send)`);
     return true;
   } catch (err) {
     const errMsg = err.message || '';
     if (/invalid_grant/i.test(errMsg) || err.code === 400 || err.code === 401) {
       console.warn('[Email Service Warning] Gmail API OAuth2 authentication failed: Refresh token is expired, invalid, or revoked. Please re-authenticate via Google OAuth Playground.');
-    } else if (/quota/i.test(errMsg) || err.code === 403 || err.code === 429) {
+    } else if (/insufficient.*scope/i.test(errMsg)) {
+      console.warn('[Email Service Warning] Gmail API OAuth2 token has insufficient scopes. Please authorize https://www.googleapis.com/auth/gmail.send.');
+    } else if (/quota|rate limit/i.test(errMsg) || err.code === 429) {
       console.warn('[Email Service Warning] Gmail API quota or rate limit exceeded:', errMsg);
     } else {
       console.warn('[Email Service Warning] Gmail API verification check failed:', err.code || err.name || errMsg);
