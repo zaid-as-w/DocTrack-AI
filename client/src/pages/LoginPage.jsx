@@ -4,7 +4,6 @@ import { ShieldCheck, Lock, Mail, User, Phone, Eye, EyeOff, AlertCircle, Sparkle
 import { useAuth } from '../context/AuthContext';
 import { sendOtp, checkHealth } from '../services/api';
 import GoogleSignInButton from '../components/auth/GoogleSignInButton';
-import Footer from '../components/layout/Footer';
 import CookieBanner from '../components/common/CookieBanner';
 
 export default function LoginPage() {
@@ -610,21 +609,6 @@ export default function LoginPage() {
         </div>
       </div>
 
-      {/* Security Reassurance */}
-      <div style={{ display: 'flex', gap: '1.5rem', marginTop: '2rem', marginBottom: '2.5rem', color: 'var(--text-muted)', fontSize: '0.75rem', flexWrap: 'wrap', justifyContent: 'center' }}>
-        <span>🔒 JWT Session Security</span>
-        <span>•</span>
-        <span>🛡️ Bcrypt Salted Hash</span>
-        <span>•</span>
-        <span>💾 Local-First Persistence</span>
-        <span>•</span>
-        <span>⚖️ GDPR & DPDP Aligned</span>
-      </div>
-
-      {/* Universal Legal Footer & Cookie Banner */}
-      <div style={{ width: '100%' }}>
-        <Footer />
-      </div>
       <CookieBanner />
     </div>
   );
